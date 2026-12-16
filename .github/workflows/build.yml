@@ -1,0 +1,160 @@
+name: Build Aria engine test
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project and fetch Ollama
+        run: |
+          mkdir -p app/src/main/java/app/aria/test app/src/main/jniLibs/arm64-v8a
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'app.aria.test'
+            compileSdk 34
+            defaultConfig { applicationId 'app.aria.test'; minSdk 26; targetSdk 34; versionCode 1; versionName '0.1' }
+            packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += '**/*.so' } }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Aria Test" android:extractNativeLibs="true" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/aria/test/MainActivity.java <<'EOF'
+          package app.aria.test;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.file.Files;
+          import java.util.*;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+            static final String BASE = "http://127.0.0.1:11600";
+            TextView out; Button go; Process server; File log;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(32, 32, 32, 32);
+              go = new Button(this); go.setText("Start test (use Wi-Fi)");
+              out = new TextView(this); out.setTextIsSelectable(true);
+              ScrollView sv = new ScrollView(this); sv.addView(out);
+              box.addView(go); box.addView(sv);
+              setContentView(box);
+              go.setOnClickListener(v -> { go.setEnabled(false); new Thread(this::test).start(); });
+            }
+
+            void say(String s) { runOnUiThread(() -> out.append(s + "\n\n")); }
+
+            void test() {
+              try {
+                if (server == null || !server.isAlive()) start();
+                say("1. Starting engine...");
+                for (int i = 0; ; i++) {
+                  try { call("/api/version", null); break; }
+                  catch (IOException e) { if (i > 30) throw e; Thread.sleep(1000); }
+                }
+                say("2. Engine is running. Downloading model (about 270 MB, please wait)...");
+                call("/api/pull", "{\"model\":\"smollm2:135m\",\"stream\":false}");
+                say("3. Model ready. Asking it to say hello...");
+                String r = call("/api/generate", "{\"model\":\"smollm2:135m\",\"prompt\":\"Say hello\",\"stream\":false}");
+                say("PASS. Reply: " + new JSONObject(r).getString("response"));
+              } catch (Exception e) {
+                say("FAIL: " + e.getMessage());
+                try {
+                  List<String> l = Files.readAllLines(log.toPath());
+                  say(String.join("\n", l.subList(Math.max(0, l.size() - 15), l.size())));
+                } catch (Exception ignored) {}
+              }
+              runOnUiThread(() -> go.setEnabled(true));
+            }
+
+            void start() throws Exception {
+              String lib = getApplicationInfo().nativeLibraryDir;
+              File run = new File(getFilesDir(), "run");
+              File dir = new File(run, "build/lib/ollama");
+              dir.mkdirs();
+              File link = new File(dir, "llama-server");
+              link.delete();
+              Os.symlink(lib + "/libllamaserver.so", link.getPath());
+              log = new File(getFilesDir(), "ollama.log");
+              ProcessBuilder p = new ProcessBuilder(lib + "/libollama.so", "serve");
+              p.directory(run);
+              Map<String, String> env = p.environment();
+              env.put("HOME", getFilesDir().getPath());
+              env.put("TMPDIR", getCacheDir().getPath());
+              env.put("OLLAMA_MODELS", new File(getFilesDir(), "models").getPath());
+              env.put("OLLAMA_HOST", "127.0.0.1:11600");
+              env.put("OLLAMA_NO_CLOUD", "1");
+              env.put("LD_LIBRARY_PATH", lib);
+              env.put("SSL_CERT_DIR", "/system/etc/security/cacerts");
+              p.redirectErrorStream(true);
+              p.redirectOutput(log);
+              server = p.start();
+            }
+
+            String call(String path, String body) throws IOException {
+              HttpURLConnection c = (HttpURLConnection) new URL(BASE + path).openConnection();
+              if (body != null) {
+                c.setDoOutput(true);
+                try (OutputStream o = c.getOutputStream()) { o.write(body.getBytes("UTF-8")); }
+              }
+              int code = c.getResponseCode();
+              InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+              Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A");
+              String text = s.hasNext() ? s.next() : "";
+              s.close();
+              if (code >= 400 || text.startsWith("{\"error\"")) throw new IOException(text);
+              return text;
+            }
+
+            @Override protected void onDestroy() {
+              if (server != null) server.destroy();
+              super.onDestroy();
+            }
+          }
+          EOF
+          R=https://packages.termux.dev/apt/termux-main
+          curl -fsSL $R/dists/stable/main/binary-aarch64/Packages -o Packages
+          for p in ollama libc++; do
+            f=$(awk -v p="$p" '$1=="Package:"{m=($2==p)} m&&$1=="Filename:"{print $2; exit}' Packages)
+            echo "Using $f"
+            curl -fsSL "$R/$f" -o pkg.deb
+            dpkg-deb -x pkg.deb root
+          done
+          U=root/data/data/com.termux/files/usr
+          J=app/src/main/jniLibs/arm64-v8a
+          cp $U/bin/ollama $J/libollama.so
+          cp $U/lib/ollama/llama-server $J/libllamaserver.so
+          cp $U/lib/ollama/*.so $U/lib/libc++_shared.so $J/
+          ls -l $J
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aria-test-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
