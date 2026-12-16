@@ -1,0 +1,190 @@
+name: Build Aria chat app
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/chat.yml', 'aria_connected6.html']
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: ~/.android/debug.keystore, key: aria-debug-key}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project and fetch Ollama
+        run: |
+          mkdir -p app/src/main/java/app/aria/test app/src/main/jniLibs/arm64-v8a
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'app.aria.test'
+            compileSdk 34
+            defaultConfig { applicationId 'app.aria.chat'; minSdk 26; targetSdk 34; versionCode 1; versionName '0.1' }
+            packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += '**/*.so' } }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Aria" android:extractNativeLibs="true" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/aria/test/MainActivity.java <<'EOF'
+          package app.aria.test;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.TextView;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            static final String BASE = "http://127.0.0.1:11600";
+            static final String MODEL = "smollm2:135m";
+            TextView status; Process server;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              status = new TextView(this); status.setPadding(48, 96, 48, 48); status.setTextSize(18);
+              setContentView(status);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              new Thread(this::prepare).start();
+            }
+
+            void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+            void prepare() {
+              try {
+                say("Starting Aria...");
+                start();
+                for (int i = 0; ; i++) {
+                  try { read(open("/api/version")); break; }
+                  catch (IOException e) { if (i > 30) throw e; Thread.sleep(1000); }
+                }
+                if (!read(open("/api/tags")).contains(MODEL)) pull();
+                String page = read(getAssets().open("index.html"));
+                runOnUiThread(() -> show(page));
+              } catch (Exception e) {
+                say("Could not start: " + e.getMessage() + "\n\nThe first run needs internet. Close and open Aria to try again.");
+              }
+            }
+
+            void show(String page) {
+              WebView w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.setWebViewClient(new WebViewClient());
+              w.setWebChromeClient(new WebChromeClient());
+              setContentView(w);
+              w.loadDataWithBaseURL(BASE + "/", page, "text/html", "UTF-8", null);
+            }
+
+            void pull() throws IOException {
+              HttpURLConnection c = open("/api/pull");
+              c.setDoOutput(true);
+              c.getOutputStream().write(("{\"model\":\"" + MODEL + "\"}").getBytes("UTF-8"));
+              boolean ok = false;
+              try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                  if (line.contains("\"error\"")) throw new IOException(line);
+                  if (line.contains("\"success\"")) ok = true;
+                  try {
+                    org.json.JSONObject j = new org.json.JSONObject(line);
+                    long t = j.optLong("total"), d = j.optLong("completed");
+                    if (t > 1000000) say("Downloading model, one time only: " + (d * 100 / t) + "%");
+                  } catch (org.json.JSONException ignored) {}
+                }
+              }
+              if (!ok) throw new IOException("download did not finish");
+            }
+
+            void start() throws Exception {
+              String lib = getApplicationInfo().nativeLibraryDir;
+              File run = new File(getFilesDir(), "run");
+              File dir = new File(run, "build/lib/ollama");
+              dir.mkdirs();
+              File link = new File(dir, "llama-server");
+              link.delete();
+              Os.symlink(lib + "/libllamaserver.so", link.getPath());
+              File log = new File(getFilesDir(), "ollama.log");
+              ProcessBuilder p = new ProcessBuilder(lib + "/libollama.so", "serve");
+              p.directory(run);
+              Map<String, String> env = p.environment();
+              env.put("HOME", getFilesDir().getPath());
+              env.put("TMPDIR", getCacheDir().getPath());
+              env.put("OLLAMA_MODELS", new File(getFilesDir(), "models").getPath());
+              env.put("OLLAMA_HOST", "127.0.0.1:11600");
+              env.put("OLLAMA_NO_CLOUD", "1");
+              env.put("LD_LIBRARY_PATH", lib);
+              env.put("SSL_CERT_DIR", "/system/etc/security/cacerts");
+              p.redirectErrorStream(true);
+              p.redirectOutput(log);
+              server = p.start();
+            }
+
+            HttpURLConnection open(String path) throws IOException {
+              return (HttpURLConnection) new URL(BASE + path).openConnection();
+            }
+
+            String read(HttpURLConnection c) throws IOException { return read(c.getInputStream()); }
+
+            String read(InputStream in) {
+              try (Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A")) { return s.hasNext() ? s.next() : ""; }
+            }
+
+            @Override protected void onDestroy() {
+              if (server != null) server.destroy();
+              super.onDestroy();
+            }
+          }
+          EOF
+          mkdir -p app/src/main/assets
+          curl -fsSL https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js -o lucide.js
+          python3 - <<'EOF'
+          import re
+          h = open('aria_connected6.html', encoding='utf-8').read()
+          assert '127.0.0.1:11434' in h
+          h = h.replace('127.0.0.1:11434', '127.0.0.1:11600')
+          h = re.sub(r'<link[^>]*fonts\.g[^>]*>', '', h)
+          js = open('lucide.js', encoding='utf-8').read()
+          h, n = re.subn(r'<script src="https://cdn\.jsdelivr\.net/npm/lucide[^"]*"></script>', lambda m: '<script>' + js + '</script>', h)
+          assert n == 1
+          open('app/src/main/assets/index.html', 'w', encoding='utf-8').write(h + '<script>checkLive()</script>')
+          EOF
+          R=https://packages.termux.dev/apt/termux-main
+          curl -fsSL $R/dists/stable/main/binary-aarch64/Packages -o Packages
+          for p in ollama libc++; do
+            f=$(awk -v p="$p" '$1=="Package:"{m=($2==p)} m&&$1=="Filename:"{print $2; exit}' Packages)
+            echo "Using $f"
+            curl -fsSL "$R/$f" -o pkg.deb
+            dpkg-deb -x pkg.deb root
+          done
+          U=root/data/data/com.termux/files/usr
+          J=app/src/main/jniLibs/arm64-v8a
+          cp $U/bin/ollama $J/libollama.so
+          cp $U/lib/ollama/llama-server $J/libllamaserver.so
+          cp $U/lib/ollama/*.so $U/lib/libc++_shared.so $J/
+          ls -l $J
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aria-chat-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
