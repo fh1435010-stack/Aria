@@ -1,0 +1,314 @@
+name: Build Aria v4
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/chat4.yml', 'aria_connected6.html']
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: ~/.android/debug.keystore, key: aria-debug-key}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project and fetch Ollama
+        run: |
+          mkdir -p app/src/main/java/app/aria/test app/src/main/jniLibs/arm64-v8a
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'app.aria.test'
+            compileSdk 34
+            defaultConfig { applicationId 'app.aria.chat'; minSdk 26; targetSdk 34; versionCode 4; versionName '0.4' }
+            packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += '**/*.so' } }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+            <application android:label="Aria" android:extractNativeLibs="true" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".AriaService" android:exported="false" android:foregroundServiceType="specialUse">
+                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="on-device AI engine"/>
+              </service>
+              <receiver android:name=".Boot" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/aria/test/MainActivity.java <<'EOF'
+          package app.aria.test;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.TextView;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            static final String BASE = "http://127.0.0.1:11600";
+            static final String MODEL = "smollm2:135m";
+            TextView status;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              status = new TextView(this); status.setPadding(48, 96, 48, 48); status.setTextSize(18);
+              setContentView(status);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              new Thread(this::prepare).start();
+              battery();
+            }
+
+            void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+            void prepare() {
+              try {
+                say("Starting Aria...");
+                start();
+                for (int i = 0; ; i++) {
+                  try { read(open("/api/version")); break; }
+                  catch (IOException e) { if (i > 30) throw e; Thread.sleep(1000); }
+                }
+                if (!read(open("/api/tags")).contains(MODEL)) pull();
+                String page = read(getAssets().open("index.html"));
+                runOnUiThread(() -> show(page));
+              } catch (Exception e) {
+                say("Could not start: " + e.getMessage() + "\n\nThe first run needs internet. Close and open Aria to try again.");
+              }
+            }
+
+            void show(String page) {
+              WebView w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.setWebViewClient(new WebViewClient());
+              w.setWebChromeClient(new WebChromeClient());
+              setContentView(w);
+              w.postDelayed(this::autostart, 9000);
+              w.loadDataWithBaseURL(BASE + "/", page, "text/html", "UTF-8", null);
+            }
+
+            void battery() {
+              android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+              if (once("battery") && !pm.isIgnoringBatteryOptimizations(getPackageName()))
+                settings(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            }
+
+            void autostart() {
+              if (isFinishing() || !once("autostart")) return;
+              new android.app.AlertDialog.Builder(this)
+                .setTitle("Start Aria after restart?")
+                .setMessage("Open settings and turn on Auto-start for Aria, if your phone has that option.")
+                .setPositiveButton("Open settings", (d, i) -> settings(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS))
+                .setNegativeButton("Deny", null)
+                .show();
+            }
+
+            boolean once(String key) {
+              android.content.SharedPreferences p = getSharedPreferences("asked", 0);
+              if (p.getBoolean(key, false)) return false;
+              p.edit().putBoolean(key, true).apply();
+              return true;
+            }
+
+            void settings(String action) {
+              try { startActivity(new android.content.Intent(action, android.net.Uri.parse("package:" + getPackageName()))); }
+              catch (Exception ignored) {}
+            }
+
+            void pull() throws IOException {
+              HttpURLConnection c = open("/api/pull");
+              c.setDoOutput(true);
+              c.getOutputStream().write(("{\"model\":\"" + MODEL + "\"}").getBytes("UTF-8"));
+              boolean ok = false;
+              try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                  if (line.contains("\"error\"")) throw new IOException(line);
+                  if (line.contains("\"success\"")) ok = true;
+                  try {
+                    org.json.JSONObject j = new org.json.JSONObject(line);
+                    long t = j.optLong("total"), d = j.optLong("completed");
+                    if (t > 1000000) say("Downloading model, one time only: " + (d * 100 / t) + "%");
+                  } catch (org.json.JSONException ignored) {}
+                }
+              }
+              if (!ok) throw new IOException("download did not finish");
+            }
+
+            void start() {
+              if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+              startForegroundService(new android.content.Intent(this, AriaService.class));
+            }
+
+            HttpURLConnection open(String path) throws IOException {
+              return (HttpURLConnection) new URL(BASE + path).openConnection();
+            }
+
+            String read(HttpURLConnection c) throws IOException { return read(c.getInputStream()); }
+
+            String read(InputStream in) {
+              try (Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A")) { return s.hasNext() ? s.next() : ""; }
+            }
+
+          }
+          EOF
+          mkdir -p app/src/main/assets
+          curl -fsSL https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js -o lucide.js
+          cat > app/src/main/java/app/aria/test/AriaService.java <<'EOF'
+          package app.aria.test;
+          import android.app.*;
+          import android.content.Intent;
+          import android.os.IBinder;
+          import android.system.Os;
+          import java.io.File;
+          import java.util.Map;
+
+          public class AriaService extends Service {
+            static Process engine; Thread keeper;
+
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              NotificationManager n = getSystemService(NotificationManager.class);
+              n.createNotificationChannel(new NotificationChannel("aria", "Aria engine", NotificationManager.IMPORTANCE_LOW));
+              PendingIntent tap = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+              startForeground(1, new Notification.Builder(this, "aria").setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("Aria is ready").setContentIntent(tap).build());
+              if (keeper == null) {
+                keeper = new Thread(() -> {
+                  try {
+                    while (true) { run(); engine.waitFor(); Thread.sleep(3000); }
+                  } catch (Exception e) { keeper = null; }
+                });
+                keeper.start();
+              }
+              return START_STICKY;
+            }
+
+            void run() throws Exception {
+              String lib = getApplicationInfo().nativeLibraryDir;
+              File run = new File(getFilesDir(), "run");
+              File dir = new File(run, "build/lib/ollama");
+              dir.mkdirs();
+              File link = new File(dir, "llama-server");
+              link.delete();
+              Os.symlink(lib + "/libllamaserver.so", link.getPath());
+              File log = new File(getFilesDir(), "ollama.log");
+              ProcessBuilder p = new ProcessBuilder(lib + "/libollama.so", "serve");
+              p.directory(run);
+              Map<String, String> env = p.environment();
+              env.put("HOME", getFilesDir().getPath());
+              env.put("TMPDIR", getCacheDir().getPath());
+              env.put("OLLAMA_MODELS", new File(getFilesDir(), "models").getPath());
+              env.put("OLLAMA_HOST", "127.0.0.1:11600");
+              env.put("OLLAMA_NO_CLOUD", "1");
+              env.put("LD_LIBRARY_PATH", lib);
+              env.put("SSL_CERT_DIR", "/system/etc/security/cacerts");
+              p.redirectErrorStream(true);
+              p.redirectOutput(log);
+              engine = p.start();
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+          cat > app/src/main/java/app/aria/test/Boot.java <<'EOF'
+          package app.aria.test;
+          import android.content.*;
+          public class Boot extends BroadcastReceiver {
+            @Override public void onReceive(Context c, Intent i) {
+              if (Intent.ACTION_BOOT_COMPLETED.equals(i.getAction())) c.startForegroundService(new Intent(c, AriaService.class));
+            }
+          }
+          EOF
+          cat > extra.js <<'EOF'
+          (()=>{
+          const KEY='aria2';
+          let saved=null; try{saved=JSON.parse(localStorage.getItem(KEY))}catch(e){}
+          if(saved) Object.assign(S,saved);
+          else { S.chats=[{t:'New chat',m:[]}]; S.cur=0; S.mem=[]; }
+          Object.assign(S,{busy:0,ctl:null,mic:false,vs:'Ready',said:'',v:'splash'});
+          const save=()=>{ if(S.v=='home'||S.v=='chat') S.done=1;
+            try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){} };
+          setInterval(save,1000);
+          document.addEventListener('visibilitychange',save);
+          const prefs=V.prefs;
+          V.prefs=function(){const h=prefs.apply(this,arguments);
+            return h.includes('data-a="restart"')?h:h.replace('</main>',B('restart','Run setup again','pri alt')+'</main>')};
+          render();
+          const css=document.createElement('style');
+          css.textContent=`#wk{position:fixed;inset:0;z-index:99;background:var(--bg);overflow:hidden;transition:opacity .7s}#wk.out{opacity:0}
+          #wk .st{position:absolute;top:62%;width:9%;height:12px;margin-left:-4.5%;border-radius:50%;background:var(--line);animation:lit .4s forwards}
+          @keyframes lit{to{background:var(--t);box-shadow:0 0 14px var(--t)}}
+          #wk svg{position:absolute;top:62%;left:0;width:130px;height:150px;margin:-146px 0 0 -65px;overflow:visible;animation:walk 2.6s linear forwards,hop .32s ease-in-out 8 alternate}
+          @keyframes walk{from{left:-20%}to{left:30%}}@keyframes hop{to{transform:translateY(-7px)}}
+          #wk .l1,#wk .l2{transform-origin:65px 108px;animation:leg .32s ease-in-out 8 alternate}#wk .l2{animation-direction:alternate-reverse}
+          @keyframes leg{from{transform:rotate(24deg)}to{transform:rotate(-24deg)}}
+          #wk .arm{transform-origin:88px 82px;animation:cast .7s 2.7s forwards}@keyframes cast{40%{transform:rotate(35deg)}to{transform:rotate(-70deg)}}
+          #wk b{position:absolute;left:50%;top:42%;font-size:22px;color:var(--t);opacity:0;animation:pop 1s 3.3s ease-out forwards}
+          @keyframes pop{15%{opacity:1}to{opacity:0;transform:translate(var(--x),var(--y)) scale(1.8)}}`;
+          document.head.appendChild(css);
+          const w=document.createElement('div'); w.id='wk';
+          let h='';
+          for(let i=0;i<8;i++) h+=`<i class="st" style="left:${6+i*9}%;animation-delay:${.3+i*.3}s"></i>`;
+          h+=`<svg viewBox="0 0 130 150" fill="none" stroke-linecap="round"><path class="l1" d="M65 108v34h9" stroke="var(--tx)" stroke-width="9"/><path class="l2" d="M65 108v34h9" stroke="var(--tx)" stroke-width="9"/><rect x="32" y="30" width="66" height="84" rx="33" fill="var(--p)"/><path d="M65 30V14" stroke="var(--p)" stroke-width="5"/><circle cx="65" cy="11" r="7" fill="var(--t)"/><circle cx="54" cy="62" r="7" fill="#fff"/><circle cx="79" cy="62" r="7" fill="#fff"/><circle cx="56" cy="63" r="3.5" fill="#141936"/><circle cx="81" cy="63" r="3.5" fill="#141936"/><path d="M55 79q11 10 23 0" stroke="#fff" stroke-width="4"/><g class="arm"><path d="M88 82l28 8" stroke="var(--tx)" stroke-width="8"/><circle cx="118" cy="90" r="7" fill="var(--tx)"/></g></svg>`;
+          for(let i=0;i<14;i++){const a=i*Math.PI/7;h+=`<b style="--x:${Math.round(Math.cos(a)*130)}px;--y:${Math.round(Math.sin(a)*130)}px">✦</b>`}
+          w.innerHTML=h; document.body.appendChild(w);
+          let ended=false;
+          const end=()=>{ if(ended)return; ended=true; w.classList.add('out'); render();
+            setTimeout(()=>w.remove(),700);
+            setTimeout(()=>{ if(S.v=='splash') go(S.done?'chat':'onboard'); },3200); };
+          w.onclick=end; setTimeout(end,4300);
+          checkLive().then(()=>render());
+          })();
+          EOF
+          python3 - <<'EOF'
+          import re
+          h = open('aria_connected6.html', encoding='utf-8').read()
+          assert '127.0.0.1:11434' in h
+          h = h.replace('127.0.0.1:11434', '127.0.0.1:11600')
+          h = re.sub(r'<link[^>]*fonts\.g[^>]*>', '', h)
+          js = open('lucide.js', encoding='utf-8').read()
+          h, n = re.subn(r'<script src="https://cdn\.jsdelivr\.net/npm/lucide[^"]*"></script>', lambda m: '<script>' + js + '</script>', h)
+          assert n == 1
+          open('app/src/main/assets/index.html', 'w', encoding='utf-8').write(h + '<script>' + open('extra.js', encoding='utf-8').read() + '</script>')
+          EOF
+          R=https://packages.termux.dev/apt/termux-main
+          curl -fsSL $R/dists/stable/main/binary-aarch64/Packages -o Packages
+          for p in ollama libc++; do
+            f=$(awk -v p="$p" '$1=="Package:"{m=($2==p)} m&&$1=="Filename:"{print $2; exit}' Packages)
+            echo "Using $f"
+            curl -fsSL "$R/$f" -o pkg.deb
+            dpkg-deb -x pkg.deb root
+          done
+          U=root/data/data/com.termux/files/usr
+          J=app/src/main/jniLibs/arm64-v8a
+          cp $U/bin/ollama $J/libollama.so
+          cp $U/lib/ollama/llama-server $J/libllamaserver.so
+          cp $U/lib/ollama/*.so $U/lib/libc++_shared.so $J/
+          ls -l $J
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aria-v4-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
