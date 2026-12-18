@@ -1,0 +1,307 @@
+name: Build Aria v9
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/chat9.yml', 'aria_connected6.html']
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: ~/.android/debug.keystore, key: aria-debug-key}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project and fetch Ollama
+        run: |
+          mkdir -p app/src/main/java/app/aria/test app/src/main/jniLibs/arm64-v8a
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'app.aria.test'
+            compileSdk 34
+            defaultConfig { applicationId 'app.aria.chat'; minSdk 26; targetSdk 34; versionCode 9; versionName '0.9' }
+            packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += '**/*.so' } }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+            <application android:label="Aria" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:extractNativeLibs="true" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".AriaService" android:exported="false" android:foregroundServiceType="specialUse">
+                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="on-device AI engine"/>
+              </service>
+              <receiver android:name=".Boot" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                  <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/aria/test/MainActivity.java <<'EOF'
+          package app.aria.test;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.TextView;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            static final String BASE = "http://127.0.0.1:11600";
+            static final String MODEL = "smollm2:135m";
+            TextView status;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              status = new TextView(this); status.setPadding(48, 96, 48, 48); status.setTextSize(18);
+              setContentView(status);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              new Thread(this::prepare).start();
+              android.content.SharedPreferences bp = getSharedPreferences("boot", 0);
+              android.widget.Toast.makeText(this, "Restart signal: " + bp.getString("t", "never received") + "\n" + bp.getString("r", ""), android.widget.Toast.LENGTH_LONG).show();
+            }
+
+            void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+            void prepare() {
+              try {
+                say("Starting Aria...");
+                start();
+                for (int i = 0; ; i++) {
+                  try { read(open("/api/version")); break; }
+                  catch (IOException e) { if (i > 30) throw e; Thread.sleep(1000); }
+                }
+                if (!read(open("/api/tags")).contains(MODEL)) pull();
+                String page = read(getAssets().open("index.html"));
+                runOnUiThread(() -> show(page));
+              } catch (Exception e) {
+                say("Could not start: " + e.getMessage() + "\n\nThe first run needs internet. Close and open Aria to try again.");
+              }
+            }
+
+            void show(String page) {
+              WebView w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.setWebViewClient(new WebViewClient());
+              w.setWebChromeClient(new WebChromeClient());
+              setContentView(w);
+              w.postDelayed(this::autostart, 9000);
+              w.loadDataWithBaseURL(BASE + "/", page, "text/html", "UTF-8", null);
+            }
+
+            void battery() {
+              android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+              if (once("battery") && !pm.isIgnoringBatteryOptimizations(getPackageName()))
+                settings(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            }
+
+            void autostart() {
+              if (isFinishing() || !once("autostart")) return;
+              new android.app.AlertDialog.Builder(this)
+                .setTitle("Start Aria after restart?")
+                .setMessage("Open settings and turn on Auto-start for Aria, if your phone has that option.")
+                .setPositiveButton("Open settings", (d, i) -> settings(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS))
+                .setNegativeButton("Deny", null)
+                .show();
+            }
+
+            boolean once(String key) {
+              android.content.SharedPreferences p = getSharedPreferences("asked", 0);
+              if (p.getBoolean(key, false)) return false;
+              p.edit().putBoolean(key, true).apply();
+              return true;
+            }
+
+            void settings(String action) {
+              try { startActivity(new android.content.Intent(action, android.net.Uri.parse("package:" + getPackageName()))); }
+              catch (Exception ignored) {}
+            }
+
+            void pull() throws IOException {
+              HttpURLConnection c = open("/api/pull");
+              c.setDoOutput(true);
+              c.getOutputStream().write(("{\"model\":\"" + MODEL + "\"}").getBytes("UTF-8"));
+              boolean ok = false;
+              try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                  if (line.contains("\"error\"")) throw new IOException(line);
+                  if (line.contains("\"success\"")) ok = true;
+                  try {
+                    org.json.JSONObject j = new org.json.JSONObject(line);
+                    long t = j.optLong("total"), d = j.optLong("completed");
+                    if (t > 1000000) say("Downloading model, one time only: " + (d * 100 / t) + "%");
+                  } catch (org.json.JSONException ignored) {}
+                }
+              }
+              if (!ok) throw new IOException("download did not finish");
+            }
+
+            void start() {
+              if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+              startForegroundService(new android.content.Intent(this, AriaService.class));
+            }
+
+            HttpURLConnection open(String path) throws IOException {
+              return (HttpURLConnection) new URL(BASE + path).openConnection();
+            }
+
+            String read(HttpURLConnection c) throws IOException { return read(c.getInputStream()); }
+
+            String read(InputStream in) {
+              try (Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A")) { return s.hasNext() ? s.next() : ""; }
+            }
+
+          }
+          EOF
+          mkdir -p app/src/main/res/mipmap-xxxhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-mdpi
+          base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'B64'
+          iVBORw0KGgoAAAANSUhEUgAAAbAAAAGwCAMAAAD/kMAYAAABgFBMVEWf9+xuzshgsLJQlJ1LipIf
+          MU4ZJUkXI0MYIEsWH0gVH0IVHEkUHT8TG0IVGk0UGUsTGUsUGUUSGTwTGEkTGEgTF0gSF0cSF0US
+          FkURFkQRFkMRFUMRFUIRF0EQFUERFzkRFjoQFEAQFD8QFD0PFTQPEz4PEz0PEzwPEjwPEjsOEjsP
+          EzgOEzcOEjoOEjkNEjUOETkOETgOETcNETcNETYNEDYOETUNETUNEDUNDjUNEjENEDQMEDQMEDEL
+          ECwMDzQMDzMMDzILDzMMDzALDjEMDjALDjAKDjILDi8LDi0KDisLDTALDS4KDS4LDS0KDS0LCzQK
+          DSwKDCwKDSoKDCsKDCoKCyoJDSsJDCsJDCoJDCkHDC8JCysJCykJCiwHCi0JDCcJCygJCycICycI
+          CyYJCigICicICiYJCiUICiUICiQHCiYICSUHCSQHCSMHCSIHCCIHCCEGCCEGCCAGBx8GBx4FBx4F
+          Bx0FBh0FBhwFBhsEBhoEBRoEBRkEBRgDAiPT+RVZAABRrklEQVR42u3diX9UR5In8JJUh44SsgqM
+          DAaXkQpobmywoSXOFcuABaYFeAbUTRtMNyyMMYfBGAPDv77vfhkRv4jMVyoB3lXuZ1ibNgLr619k
+          ZLysqtqvyXr27OnTp08eR+uXZD2K1sMHybofr3v37kbrTrxuJetmsm5cj9fVq8vRuhKvy5cvX4rW
+          hWSdT9e5aC0uLp5N15l0nT59Il4Lx7P1TbqOHj1SrK/Kdfjw4YPlOgDXXrr2sL/Hv8j5qtHv4fyO
+          5R/j6NHsz5b/UReSP/np09m/SfbvFf0bxv+i2b9z+g2IvxWXLyffmCvxt+jq1eT7dSP95qXfyOR7
+          Gn9z791LvtPpN/1hDJBSxChPnj599uxZIlXLvCKwJyWY9LqXe91xvW6kXldzryvBXikX8zrqeClc
+          BtUea+lsXrKjOVkhlpF5xS4lYlcKsaup2A1X7E4udk8RS8CexGDPCrBnKRj1elh63edeK4qXC1bB
+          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
