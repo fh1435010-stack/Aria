@@ -2372,6 +2372,7 @@ jobs:
       - name: Use saved signing key if present
         run: |
           if [ -f debug.keystore ]; then mkdir -p ~/.android && cp debug.keystore ~/.android/debug.keystore; fi
+      - run: sed -i '/^package /a import android.widget.LinearLayout;\nimport android.widget.Button;\nimport org.json.JSONObject;' app/src/main/java/app/aria/test/MainActivity.java
       - run: gradle :app:assembleDebug --no-daemon -Pandroid.useAndroidX=true
       - uses: actions/upload-artifact@v4
         with:
