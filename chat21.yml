@@ -1,0 +1,2384 @@
+name: Build Aria v21
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/chat21.yml', 'aria_connected6.html']
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: ~/.android/debug.keystore, key: aria-debug-key}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project and fetch Ollama
+        run: |
+          mkdir -p app/src/main/java/app/aria/test app/src/main/jniLibs/arm64-v8a
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'app.aria.test'
+            compileSdk 34
+            defaultConfig { applicationId 'app.aria.chat'; minSdk 26; targetSdk 34; versionCode 21; versionName '0.21'; ndk { abiFilters 'arm64-v8a' } }
+            packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += '**/*.so' } }
+          }
+          EOF
+          cat >> app/build.gradle <<'EOF'
+          dependencies {
+            implementation 'cz.adaptech.tesseract4android:tesseract4android:4.7.0'
+            implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+            <application android:label="Aria" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:extractNativeLibs="true" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".AriaService" android:exported="false" android:foregroundServiceType="specialUse">
+                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="on-device AI engine"/>
+              </service>
+              <receiver android:name=".Boot" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                  <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/aria/test/MainActivity.java <<'EOF'
+          package app.aria.test;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.TextView;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            static final String BASE = "http://127.0.0.1:11600";
+            static final String MODEL = "lfm3:1.7b-qad-q4_0";
+            static final String FALLBACK = "smollm2:135m";
+            TextView status; WebView w; Db db; Docs docs; Backups bk; boolean pendingKeep;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              applySecure();
+              status = new TextView(this); status.setPadding(48, 96, 48, 48); status.setTextSize(18);
+              setContentView(status);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              new Thread(this::prepare).start();
+              android.content.SharedPreferences bp = getSharedPreferences("boot", 0);
+              android.widget.Toast.makeText(this, "Restart signal: " + bp.getString("t", "never received") + "\n" + bp.getString("r", ""), android.widget.Toast.LENGTH_LONG).show();
+            }
+
+            void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+            void prepare() {
+              try {
+                say("Starting Aria...");
+                start();
+                for (int i = 0; ; i++) {
+                  try { read(open("/api/version")); break; }
+                  catch (IOException e) { if (i > 30) throw e; Thread.sleep(1000); }
+                }
+                String tags = read(open("/api/tags"));
+                if (!tags.contains(MODEL)) {
+                  try { pull(MODEL); }
+                  catch (Exception e) {
+                    if (!tags.contains(FALLBACK)) { askFallback(String.valueOf(e.getMessage())); return; }
+                    say("Could not download the main model. Opening with the model already installed...");
+                    Thread.sleep(3000);
+                  }
+                }
+                String page = read(getAssets().open("index.html"));
+                runOnUiThread(() -> show(page));
+              } catch (Exception e) {
+                say("Could not start: " + e.getMessage() + "\n\nThe first run needs internet. Close and open Aria to try again.");
+              }
+            }
+
+            void show(String page) {
+              w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.setWebViewClient(new WebViewClient());
+              w.setWebChromeClient(new WebChromeClient());
+              Db.premigrate(this); db = new Db(this); docs = new Docs(this, db, this::js); bk = new Backups(this);
+              w.addJavascriptInterface(db, "AriaDB");
+              w.addJavascriptInterface(new Files(), "AriaFiles");
+              w.addJavascriptInterface(new DocsBridge(), "AriaDocs");
+              w.addJavascriptInterface(new SecBridge(), "AriaSec");
+              w.addJavascriptInterface(new BkBridge(), "AriaBk");
+              w.addJavascriptInterface(new SelfBridge(), "AriaSelf");
+              android.widget.Toast.makeText(this, "Database: " + db.stats(), android.widget.Toast.LENGTH_LONG).show();
+              gate();
+              w.postDelayed(this::autostart, 9000);
+              w.loadDataWithBaseURL(BASE + "/", page, "text/html", "UTF-8", null);
+            }
+
+            void battery() {
+              android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+              if (once("battery") && !pm.isIgnoringBatteryOptimizations(getPackageName()))
+                settings(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            }
+
+            void autostart() {
+              if (isFinishing() || !once("autostart")) return;
+              new android.app.AlertDialog.Builder(this)
+                .setTitle("Start Aria after restart?")
+                .setMessage("Open settings and turn on Auto-start for Aria, if your phone has that option.")
+                .setPositiveButton("Open settings", (d, i) -> settings(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS))
+                .setNegativeButton("Deny", null)
+                .show();
+            }
+
+            String pendingText = "";
+            static final int REQ_SAVE = 101, REQ_OPEN = 102, REQ_DOC = 103, REQ_TREE = 105;
+
+            class Files {
+              @JavascriptInterface public void saveFile(String name, String content) {
+                pendingText = content;
+                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT)
+                  .addCategory(android.content.Intent.CATEGORY_OPENABLE).setType(name.endsWith(".txt") ? "text/plain" : "application/json").putExtra(android.content.Intent.EXTRA_TITLE, name);
+                runOnUiThread(() -> startActivityForResult(i, REQ_SAVE));
+              }
+              @JavascriptInterface public void pickFile() {
+                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                  .addCategory(android.content.Intent.CATEGORY_OPENABLE).setType("*/*");
+                runOnUiThread(() -> startActivityForResult(i, REQ_OPEN));
+              }
+            }
+
+            class DocsBridge {
+              @JavascriptInterface public void pick(boolean keep) {
+                pendingKeep = keep;
+                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                  .addCategory(android.content.Intent.CATEGORY_OPENABLE).setType("*/*")
+                  .putExtra(android.content.Intent.EXTRA_MIME_TYPES, new String[]{"application/pdf", "text/plain", "text/markdown", "text/csv", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "image/*"});
+                runOnUiThread(() -> startActivityForResult(i, REQ_DOC));
+              }
+              @JavascriptInterface public String list() { return db.docs(); }
+              @JavascriptInterface public boolean remove(String id) { return db.removeDoc(id); }
+              @JavascriptInterface public String find(String q, int limit, String ids) { return db.chunkSearch(q, limit, ids); }
+              @JavascriptInterface public boolean hasUrdu() { return docs.hasLang("urd"); }
+              @JavascriptInterface public long urduSize() { return docs.urduSize(); }
+              @JavascriptInterface public void getUrdu() { docs.downloadUrdu(); }
+            }
+
+            static final int REQ_AUTH = 104;
+            boolean unlockedSession = false, authing = false;
+            long lastBg = 0;
+            Runnable pendingOk, pendingFail;
+
+            android.content.SharedPreferences sp() { return getSharedPreferences("sec", 0); }
+
+            void applySecure() {
+              if (sp().getBoolean("applock", false)) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+              else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+
+            void gate() {
+              if (!sp().getBoolean("applock", false) || unlockedSession) { if (w != null) setContentView(w); return; }
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL); box.setGravity(android.view.Gravity.CENTER); box.setPadding(48, 48, 48, 48);
+              TextView t = new TextView(this); t.setText("Aria is locked"); t.setTextSize(22); t.setGravity(android.view.Gravity.CENTER);
+              Button b = new Button(this); b.setText("Unlock"); b.setOnClickListener(v -> tryUnlock());
+              box.addView(t); box.addView(b);
+              setContentView(box);
+              tryUnlock();
+            }
+
+            void tryUnlock() {
+              authenticate("Unlock Aria", () -> { unlockedSession = true; if (w != null) setContentView(w); }, () -> {});
+            }
+
+            @Override protected void onStop() { super.onStop(); lastBg = System.currentTimeMillis(); }
+
+            @Override protected void onStart() {
+              super.onStart();
+              if (w != null && !authing && sp().getBoolean("applock", false) && System.currentTimeMillis() - lastBg > sp().getInt("timeout", 60) * 1000L) { unlockedSession = false; gate(); }
+            }
+
+            void authenticate(String title, Runnable ok, Runnable fail) {
+              runOnUiThread(() -> {
+                authing = true;
+                try {
+                  if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    android.hardware.biometrics.BiometricPrompt.Builder b = new android.hardware.biometrics.BiometricPrompt.Builder(this).setTitle(title).setSubtitle("Use your phone's screen lock");
+                    if (android.os.Build.VERSION.SDK_INT >= 30) b.setAllowedAuthenticators(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG | android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+                    else b.setDeviceCredentialAllowed(true);
+                    b.build().authenticate(new android.os.CancellationSignal(), getMainExecutor(), new android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                      @Override public void onAuthenticationSucceeded(android.hardware.biometrics.BiometricPrompt.AuthenticationResult r) { authing = false; ok.run(); }
+                      @Override public void onAuthenticationError(int code, CharSequence msg) { authing = false; fail.run(); }
+                    });
+                  } else {
+                    android.app.KeyguardManager km = getSystemService(android.app.KeyguardManager.class);
+                    android.content.Intent i = km.createConfirmDeviceCredentialIntent(title, "Use your phone's screen lock");
+                    if (i == null) { authing = false; fail.run(); return; }
+                    pendingOk = ok; pendingFail = fail;
+                    startActivityForResult(i, REQ_AUTH);
+                  }
+                } catch (Exception e) { authing = false; fail.run(); }
+              });
+            }
+
+            void onConfirmed(String tag) {
+              int k = tag.indexOf(':'); String op = tag.substring(0, k), id = tag.substring(k + 1);
+              if (op.equals("unlock")) Crypto.unlocked.add(id);
+              else if (op.equals("protect") || op.equals("unprotect")) Crypto.allowed.add(tag);
+              else if (op.equals("applockon")) { sp().edit().putBoolean("applock", true).apply(); unlockedSession = true; applySecure(); }
+              else if (op.equals("applockoff")) { sp().edit().putBoolean("applock", false).apply(); applySecure(); }
+            }
+
+            class SecBridge {
+              @JavascriptInterface public boolean secure() { return getSystemService(android.app.KeyguardManager.class).isDeviceSecure(); }
+              @JavascriptInterface public boolean appLock() { return sp().getBoolean("applock", false); }
+              @JavascriptInterface public int timeout() { return sp().getInt("timeout", 60); }
+              @JavascriptInterface public void setTimeout(int s) { sp().edit().putInt("timeout", Math.max(15, s)).apply(); }
+              @JavascriptInterface public void confirm(String tag) {
+                if (!secure()) { js("toast('Set a screen lock in Android Settings first.')"); return; }
+                authenticate("Confirm it is you", () -> { onConfirmed(tag); js("A.authok('" + tag.replace("'", "") + "')"); }, () -> js("toast('Not confirmed.')"));
+              }
+              @JavascriptInterface public String open(String id) { return Crypto.unlocked.contains(id) ? db.openConv(id) : ""; }
+              @JavascriptInterface public boolean convert(String id, boolean on) {
+                if (!Crypto.allowed.remove((on ? "protect:" : "unprotect:") + id)) return false;
+                boolean ok = db.convert(id, on);
+                if (ok) { if (on) Crypto.unlocked.add(id); else Crypto.unlocked.remove(id); }
+                return ok;
+              }
+              @JavascriptInterface public void lock(String id) { Crypto.unlocked.remove(id); }
+            }
+
+            class BkBridge {
+              @JavascriptInterface public String status() {
+                try {
+                  JSONObject o = new JSONObject();
+                  o.put("folder", bk.hasFolder()); o.put("days", bk.sp().getInt("days", 0)); o.put("keep", bk.sp().getInt("keep", 5)); o.put("last", bk.sp().getLong("last", 0));
+                  int n = 0; try { if (bk.hasFolder()) n = bk.files().size(); } catch (Exception ignored) {}
+                  o.put("count", n);
+                  return o.toString();
+                } catch (Exception e) { return "{}"; }
+              }
+              @JavascriptInterface public void choose() {
+                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE)
+                  .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION | android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                runOnUiThread(() -> startActivityForResult(i, REQ_TREE));
+              }
+              @JavascriptInterface public void setSchedule(int d) { bk.sp().edit().putInt("days", d).apply(); }
+              @JavascriptInterface public void setKeep(int n) { bk.sp().edit().putInt("keep", Math.max(2, n)).apply(); }
+              @JavascriptInterface public boolean due() { return bk.due(); }
+              @JavascriptInterface public String backupNow(String json) { return bk.backupNow(json); }
+              @JavascriptInterface public String check() { return bk.check(); }
+            }
+
+            class SelfBridge {
+              @JavascriptInterface public String run() { return SelfTest.run(MainActivity.this, db, docs, bk).toString(); }
+              @JavascriptInterface public long memFree() {
+                try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/meminfo"))) {
+                  for (String l; (l = r.readLine()) != null; ) if (l.startsWith("MemAvailable:")) return Long.parseLong(l.replaceAll("[^0-9]", ""));
+                } catch (Exception ignored) {}
+                return 0;
+              }
+            }
+
+            void js(String code) { runOnUiThread(() -> { if (w != null) w.evaluateJavascript(code, null); }); }
+
+            @Override protected void onActivityResult(int req, int res, android.content.Intent data) {
+              super.onActivityResult(req, res, data);
+              if (req == REQ_AUTH) { authing = false; Runnable r = res == RESULT_OK ? pendingOk : pendingFail; pendingOk = null; pendingFail = null; if (r != null) r.run(); return; }
+              if (res != RESULT_OK || data == null || data.getData() == null) return;
+              final android.net.Uri uri = data.getData();
+              new Thread(() -> {
+                try {
+                  if (req == REQ_SAVE) {
+                    try (java.io.OutputStream o = getContentResolver().openOutputStream(uri, "wt")) { o.write(pendingText.getBytes("UTF-8")); }
+                    pendingText = "";
+                    js("toast('File saved.')");
+                  } else if (req == REQ_OPEN) {
+                    String text;
+                    try (java.io.InputStream in = getContentResolver().openInputStream(uri)) { text = read(in); }
+                    if (text.length() > 20000000) { js("toast('That file is too large.')"); return; }
+                    js("window.__imp(" + org.json.JSONObject.quote(text) + ")");
+                  } else if (req == REQ_DOC) { docs.process(uri, pendingKeep); } else if (req == REQ_TREE) { getContentResolver().takePersistableUriPermission(uri, data.getFlags() & (android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)); bk.setFolder(uri); js("A.backups()"); }
+                } catch (Exception e) { js("toast('File error: " + String.valueOf(e.getMessage()).replace("'", " ") + "')"); }
+              }).start();
+            }
+
+            boolean once(String key) {
+              android.content.SharedPreferences p = getSharedPreferences("asked", 0);
+              if (p.getBoolean(key, false)) return false;
+              p.edit().putBoolean(key, true).apply();
+              return true;
+            }
+
+            void settings(String action) {
+              try { startActivity(new android.content.Intent(action, android.net.Uri.parse("package:" + getPackageName()))); }
+              catch (Exception ignored) {}
+            }
+
+            void askFallback(String why) {
+              runOnUiThread(() -> {
+                status.setText("Could not download the main model (" + why + ").\n\nTap here to use the small model (SmolLM2 135M) instead.");
+                status.setOnClickListener(v -> {
+                  status.setOnClickListener(null);
+                  new Thread(() -> {
+                    try { pull(FALLBACK); String page = read(getAssets().open("index.html")); runOnUiThread(() -> show(page)); }
+                    catch (Exception x) { say("Failed: " + x.getMessage()); }
+                  }).start();
+                });
+              });
+            }
+
+            void pull(String model) throws IOException {
+              HttpURLConnection c = open("/api/pull");
+              c.setDoOutput(true);
+              c.getOutputStream().write(("{\"model\":\"" + model + "\"}").getBytes("UTF-8"));
+              boolean ok = false;
+              try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                  if (line.contains("\"error\"")) throw new IOException(line);
+                  if (line.contains("\"success\"")) ok = true;
+                  try {
+                    org.json.JSONObject j = new org.json.JSONObject(line);
+                    long t = j.optLong("total"), d = j.optLong("completed");
+                    if (t > 1000000) say("Downloading model, one time only: " + (d * 100 / t) + "%");
+                  } catch (org.json.JSONException ignored) {}
+                }
+              }
+              if (!ok) throw new IOException("download did not finish");
+            }
+
+            void start() {
+              if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+              startForegroundService(new android.content.Intent(this, AriaService.class));
+            }
+
+            HttpURLConnection open(String path) throws IOException {
+              return (HttpURLConnection) new URL(BASE + path).openConnection();
+            }
+
+            String read(HttpURLConnection c) throws IOException { return read(c.getInputStream()); }
+
+            String read(InputStream in) {
+              try (Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A")) { return s.hasNext() ? s.next() : ""; }
+            }
+
+          }
+          EOF
+          mkdir -p app/src/main/res/mipmap-xxxhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-mdpi
+          base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'B64'
+          iVBORw0KGgoAAAANSUhEUgAAAbAAAAGwCAMAAAD/kMAYAAABgFBMVEWf9+xuzshgsLJQlJ1LipIf
+          MU4ZJUkXI0MYIEsWH0gVH0IVHEkUHT8TG0IVGk0UGUsTGUsUGUUSGTwTGEkTGEgTF0gSF0cSF0US
+          FkURFkQRFkMRFUMRFUIRF0EQFUERFzkRFjoQFEAQFD8QFD0PFTQPEz4PEz0PEzwPEjwPEjsOEjsP
+          EzgOEzcOEjoOEjkNEjUOETkOETgOETcNETcNETYNEDYOETUNETUNEDUNDjUNEjENEDQMEDQMEDEL
+          ECwMDzQMDzMMDzILDzMMDzALDjEMDjALDjAKDjILDi8LDi0KDisLDTALDS4KDS4LDS0KDS0LCzQK
+          DSwKDCwKDSoKDCsKDCoKCyoJDSsJDCsJDCoJDCkHDC8JCysJCykJCiwHCi0JDCcJCygJCycICycI
+          CyYJCigICicICiYJCiUICiUICiQHCiYICSUHCSQHCSMHCSIHCCIHCCEGCCEGCCAGBx8GBx4FBx4F
+          Bx0FBh0FBhwFBhsEBhoEBRoEBRkEBRgDAiPT+RVZAABRrklEQVR42u3diX9UR5In8JJUh44SsgqM
+          DAaXkQpobmywoSXOFcuABaYFeAbUTRtMNyyMMYfBGAPDv77vfhkRv4jMVyoB3lXuZ1ibNgLr619k
+          ZLysqtqvyXr27OnTp08eR+uXZD2K1sMHybofr3v37kbrTrxuJetmsm5cj9fVq8vRuhKvy5cvX4rW
+          hWSdT9e5aC0uLp5N15l0nT59Il4Lx7P1TbqOHj1SrK/Kdfjw4YPlOgDXXrr2sL/Hv8j5qtHv4fyO
+          5R/j6NHsz5b/UReSP/np09m/SfbvFf0bxv+i2b9z+g2IvxWXLyffmCvxt+jq1eT7dSP95qXfyOR7
+          Gn9z791LvtPpN/1hDJBSxChPnj599uxZIlXLvCKwJyWY9LqXe91xvW6kXldzryvBXikX8zrqeClc
+          BtUea+lsXrKjOVkhlpF5xS4lYlcKsaup2A1X7E4udk8RS8CexGDPCrBnKRj1elh63edeK4qXC1bB
+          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
+          B64
+          base64 -d > /tmp/icon192.png <<'B64'
+          iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAABgFBMVEWf+O1w0ctnu7pSlp5Mi5Ms
+          SmIaKEgYI0cYIEsVIEMVHUoUHT8VGkwUGUsUGkISGjsTGEkTGEgTF0gSF0cSF0URF0MSFkURFkQR
+          FkMRFUMRFUIRFEUSFzwRFUAQFzcQFUARFEAQFEAQFD8QFD0PFTQPEz4QEz0PEz0QEzwPEzwPEjwP
+          EzsPEjsOEjsPEzgOEzcOEjoOEjkNEjUOETkOETgNETgOEDgOETcNETcOETUNETYNEDYNEDUNEjEN
+          EDQMEDQMEDENDzIMDzQMDzMMDzILDzQMDzALDjELDjAJDjALDi8LDiwLDS8LDS4KDS4LDS0KDS0L
+          DSwKDSwKDCwKDSsKDCsKDCoJDSkJDCsJDCoJDCkLCywJCysJCykJCiwHCSsJDCcJCygJCycICygI
+          CycICyYJCigICicICiYICiUICiQICScHCSQHCSMHCSIHCCEGCCEGCCAGCB8GBx8GBx4GBSQFBx4F
+          Bx0FBh0FBhwFBhsEBhoEBRoEBRkEBRgFAyKByo3FAAAdnklEQVR42u2c+X8UR5LFS91dfUI3wgIL
+          LDVr1CxmZUkI8DIIupER2zC6kMUp7cqAwWMki5vhtOFf38yMiMyIzKyWBHjGPzg/M7508L75XkRm
+          dVVl8vTpkyePHz16+HBzc2N9/cGDB7/cv3v37traysrK9etXry4vLS0tLizMzl6+fPnSpe7Fixdn
+          1Dh/vnNOjbNnp/6mxyk1Tp6cVOM4jbGxsW/5UP9OX9Lfd/Kk/plT+oenzp49q35X5/z5C+o3qz+g
+          e+mS+sNmZ2cXFhaXlpaXr16/fmtlZW1t7e7d+/d/efBgfX19c/Phw0ePHj9+8vRpogAeP1b6FcC6
+          BkD9qysrtxTA8nJE/wXQfxb1W/lWutQeoTAImuE7/QuA4FyEQAEsaYDrK5pACdMADwDgoQZ4ogCk
+          Ab/cv6/1r6H+pbh+Nv1Gvpt81D46eswfowThbAhNiBNc1RbECZ4mqP8hBmhr/WL6pXyjPpTuUzgG
+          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
+          B64
+          for d in xxhdpi xhdpi hdpi mdpi; do cp /tmp/icon192.png app/src/main/res/mipmap-$d/ic_launcher.png; done
+          mkdir -p app/src/main/assets
+          mkdir -p app/src/main/assets/tessdata && curl -fsSL https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata -o app/src/main/assets/tessdata/eng.traineddata && test $(stat -c%s app/src/main/assets/tessdata/eng.traineddata) -gt 1000000
+          curl -fsSL https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js -o lucide.js
+          cat > app/src/main/java/app/aria/test/AriaService.java <<'EOF'
+          package app.aria.test;
+          import android.app.*;
+          import android.content.Intent;
+          import android.os.IBinder;
+          import android.system.Os;
+          import java.io.File;
+          import java.util.Map;
+
+          public class AriaService extends Service {
+            static Process engine; Thread keeper;
+
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              NotificationManager n = getSystemService(NotificationManager.class);
+              n.createNotificationChannel(new NotificationChannel("aria", "Aria engine", NotificationManager.IMPORTANCE_LOW));
+              PendingIntent tap = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+              startForeground(1, new Notification.Builder(this, "aria").setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("Aria is ready").setContentIntent(tap).build());
+              if (keeper == null) {
+                keeper = new Thread(() -> {
+                  try {
+                    while (true) { run(); engine.waitFor(); Thread.sleep(3000); }
+                  } catch (Exception e) { keeper = null; }
+                });
+                keeper.start();
+              }
+              return START_STICKY;
+            }
+
+            void run() throws Exception {
+              String lib = getApplicationInfo().nativeLibraryDir;
+              File run = new File(getFilesDir(), "run");
+              File dir = new File(run, "build/lib/ollama");
+              dir.mkdirs();
+              File link = new File(dir, "llama-server");
+              link.delete();
+              Os.symlink(lib + "/libllamaserver.so", link.getPath());
+              File log = new File(getFilesDir(), "ollama.log");
+              ProcessBuilder p = new ProcessBuilder(lib + "/libollama.so", "serve");
+              p.directory(run);
+              Map<String, String> env = p.environment();
+              env.put("HOME", getFilesDir().getPath());
+              env.put("TMPDIR", getCacheDir().getPath());
+              env.put("OLLAMA_MODELS", new File(getFilesDir(), "models").getPath());
+              env.put("OLLAMA_HOST", "127.0.0.1:11600");
+              env.put("OLLAMA_NO_CLOUD", "1");
+              env.put("LD_LIBRARY_PATH", lib);
+              env.put("SSL_CERT_DIR", "/system/etc/security/cacerts");
+              p.redirectErrorStream(true);
+              p.redirectOutput(log);
+              engine = p.start();
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+          cat > app/src/main/java/app/aria/test/Db.java <<'EOF'
+          package app.aria.test;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.database.Cursor;
+          import android.database.sqlite.SQLiteDatabase;
+          import android.database.sqlite.SQLiteOpenHelper;
+          import android.webkit.JavascriptInterface;
+          import java.util.HashSet;
+          import java.util.Set;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class Db extends SQLiteOpenHelper {
+            static final int VERSION = 3;
+            static final long KEEP_DELETED_MS = 30L * 24 * 3600 * 1000;
+            static final int PAGE = 40;
+            final Context ctx;
+            boolean fts = false;
+
+            public Db(Context c) { super(c, "aria.db", null, VERSION); ctx = c; }
+
+            @Override public void onConfigure(SQLiteDatabase d) { d.setForeignKeyConstraintsEnabled(true); }
+
+            @Override public void onCreate(SQLiteDatabase d) {
+              d.execSQL("CREATE TABLE conversations(id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, deleted_at INTEGER, archived INTEGER DEFAULT 0, pinned INTEGER DEFAULT 0, msg_count INTEGER DEFAULT 0, meta TEXT, is_encrypted INTEGER DEFAULT 0)");
+              d.execSQL("CREATE TABLE messages(conv_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, seq INTEGER NOT NULL, id TEXT, role TEXT, content TEXT, ts INTEGER, model TEXT, status TEXT DEFAULT 'done', fmt TEXT DEFAULT 'text', raw TEXT, PRIMARY KEY(conv_id, seq))");
+              d.execSQL("CREATE TABLE memories(id INTEGER PRIMARY KEY AUTOINCREMENT, mid TEXT, category TEXT, content TEXT, source TEXT, verified INTEGER, pinned INTEGER, status TEXT, project TEXT, created_at INTEGER, updated_at INTEGER, sensitivity TEXT DEFAULT 'normal', confidence REAL DEFAULT 1, version INTEGER DEFAULT 1, expires_at INTEGER, raw TEXT)");
+              d.execSQL("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)");
+              d.execSQL("CREATE INDEX idx_conv_updated ON conversations(deleted_at, updated_at)");
+              d.execSQL("CREATE INDEX idx_mem_project ON memories(project, verified)");
+              extras(d);
+            }
+
+            void extras(SQLiteDatabase d) {
+              d.execSQL("CREATE TABLE IF NOT EXISTS memory_versions(mid TEXT, version INTEGER, content TEXT, changed_at INTEGER, reason TEXT)");
+              d.execSQL("CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, name TEXT, mime TEXT, size INTEGER, imported_at INTEGER, kind TEXT, keep_original INTEGER DEFAULT 0, status TEXT, hash TEXT, text_len INTEGER DEFAULT 0, locked INTEGER DEFAULT 0)");
+              d.execSQL("CREATE TABLE IF NOT EXISTS doc_chunks(doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, idx INTEGER NOT NULL, text TEXT, page INTEGER, PRIMARY KEY(doc_id, idx))");
+              d.execSQL("CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, conv_id TEXT, name TEXT, mime TEXT, size INTEGER, imported_at INTEGER, path TEXT, hash TEXT)");
+            }
+
+            @Override public void onUpgrade(SQLiteDatabase d, int from, int to) {
+              if (from < 2) {
+                d.execSQL("ALTER TABLE messages ADD COLUMN id TEXT");
+                d.execSQL("ALTER TABLE messages ADD COLUMN status TEXT DEFAULT 'done'");
+                d.execSQL("ALTER TABLE messages ADD COLUMN fmt TEXT DEFAULT 'text'");
+                d.execSQL("ALTER TABLE memories ADD COLUMN mid TEXT");
+                d.execSQL("ALTER TABLE memories ADD COLUMN updated_at INTEGER");
+                d.execSQL("ALTER TABLE memories ADD COLUMN sensitivity TEXT DEFAULT 'normal'");
+                d.execSQL("ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1");
+                d.execSQL("ALTER TABLE memories ADD COLUMN version INTEGER DEFAULT 1");
+                d.execSQL("ALTER TABLE memories ADD COLUMN expires_at INTEGER");
+                d.execSQL("UPDATE memories SET mid='m'||id WHERE mid IS NULL");
+                d.execSQL("UPDATE messages SET id=conv_id||':'||seq WHERE id IS NULL");
+                extras(d);
+              }
+              if (from < 3) d.execSQL("ALTER TABLE conversations ADD COLUMN is_encrypted INTEGER DEFAULT 0");
+            }
+
+            @Override public void onOpen(SQLiteDatabase d) {
+              d.delete("conversations", "deleted_at IS NOT NULL AND deleted_at < ?", new String[]{String.valueOf(System.currentTimeMillis() - KEEP_DELETED_MS)});
+              try {
+                d.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS msg_fts USING fts4(content, conv_id, seq, notindexed=conv_id, notindexed=seq)");
+                fts = true;
+                if (one(d, "SELECT COUNT(*) FROM msg_fts").equals("0") && !one(d, "SELECT COUNT(*) FROM messages").equals("0"))
+                  d.execSQL("INSERT INTO msg_fts(content, conv_id, seq) SELECT content, conv_id, seq FROM messages");
+                d.execSQL("DELETE FROM msg_fts WHERE conv_id NOT IN (SELECT id FROM conversations)");
+              } catch (Exception e) { fts = false; }
+              try {
+                d.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts4(content, doc_id, idx, notindexed=doc_id, notindexed=idx)");
+                cfts = true;
+                d.execSQL("DELETE FROM chunk_fts WHERE doc_id NOT IN (SELECT id FROM documents)");
+              } catch (Exception e) { cfts = false; }
+            }
+
+            JSONObject conv(SQLiteDatabase d, String id, String metaJson, int limit) throws Exception {
+              JSONObject o = new JSONObject(dec(metaJson));
+              o.put("id", id);
+              int n = 0;
+              try (Cursor c = d.rawQuery("SELECT COUNT(*) FROM messages WHERE conv_id=?", new String[]{id})) { if (c.moveToFirst()) n = c.getInt(0); }
+              int off = limit > 0 ? Math.max(0, n - limit) : 0;
+              JSONArray m = new JSONArray();
+              try (Cursor q = d.rawQuery("SELECT raw FROM messages WHERE conv_id=? AND seq>=? ORDER BY seq", new String[]{id, String.valueOf(off)})) {
+                while (q.moveToNext()) m.put(new JSONArray(dec(q.getString(0))));
+              }
+              o.put("m", m);
+              o.put("off", off);
+              return o;
+            }
+
+            @JavascriptInterface public String load() {
+              try {
+                SQLiteDatabase d = getWritableDatabase();
+                JSONObject out = new JSONObject();
+                JSONArray chats = new JSONArray();
+                try (Cursor c = d.rawQuery("SELECT id, meta, is_encrypted, pinned, archived FROM conversations WHERE deleted_at IS NULL ORDER BY created_at, rowid", null)) {
+                  while (c.moveToNext()) chats.put(c.getInt(2) == 1 ? stub(c.getString(0), c.getInt(3) == 1, c.getInt(4) == 1) : conv(d, c.getString(0), c.getString(1), PAGE));
+                }
+                JSONArray mem = new JSONArray();
+                try (Cursor c = d.rawQuery("SELECT raw FROM memories ORDER BY id", null)) {
+                  while (c.moveToNext()) mem.put(new JSONArray(c.getString(0)));
+                }
+                out.put("chats", chats);
+                out.put("mem", mem);
+                try (Cursor c = d.rawQuery("SELECT v FROM kv WHERE k='settings'", null)) {
+                  out.put("settings", c.moveToFirst() ? new JSONObject(c.getString(0)) : JSONObject.NULL);
+                }
+                return out.toString();
+              } catch (Exception e) { return "{\"error\":\"" + String.valueOf(e.getMessage()).replace("\"", "'") + "\"}"; }
+            }
+
+            static String dec(String s) throws Exception { return Crypto.isEnc(s) ? Crypto.dec(s) : s; }
+
+            JSONObject stub(String id, boolean pinned, boolean archived) throws Exception {
+              JSONObject o = new JSONObject();
+              o.put("id", id); o.put("t", "Locked chat"); o.put("enc", true); o.put("locked", true);
+              o.put("m", new JSONArray()); o.put("off", 0); o.put("p", pinned); o.put("a", archived);
+              return o;
+            }
+
+            String openConv(String id) {
+              try {
+                SQLiteDatabase d = getReadableDatabase(); String meta = null;
+                try (Cursor c = d.rawQuery("SELECT meta FROM conversations WHERE id=? AND deleted_at IS NULL", new String[]{id})) { if (c.moveToFirst()) meta = c.getString(0); }
+                return meta == null ? "" : conv(d, id, meta, PAGE).toString();
+              } catch (Exception e) { return ""; }
+            }
+
+            boolean convert(String id, boolean on) {
+              SQLiteDatabase d = getWritableDatabase(); d.beginTransaction();
+              try {
+                String meta = null;
+                try (Cursor c = d.rawQuery("SELECT meta FROM conversations WHERE id=?", new String[]{id})) { if (c.moveToFirst()) meta = c.getString(0); }
+                if (meta == null) return false;
+                String plainMeta = dec(meta); JSONObject mo = new JSONObject(plainMeta);
+                java.util.List<String[]> rows = new java.util.ArrayList<>();
+                try (Cursor q = d.rawQuery("SELECT seq, raw FROM messages WHERE conv_id=? ORDER BY seq", new String[]{id})) { while (q.moveToNext()) rows.add(new String[]{q.getString(0), q.getString(1)}); }
+                ContentValues cv = new ContentValues();
+                cv.put("is_encrypted", on ? 1 : 0); cv.put("title", on ? "Locked chat" : mo.optString("t", "")); cv.put("meta", on ? Crypto.enc(plainMeta) : plainMeta);
+                d.update("conversations", cv, "id=?", new String[]{id});
+                if (fts) d.execSQL("DELETE FROM msg_fts WHERE conv_id=?", new Object[]{id});
+                for (String[] r : rows) {
+                  String raw = dec(r[1]); JSONArray m = new JSONArray(raw); ContentValues mv = new ContentValues();
+                  mv.put("raw", on ? Crypto.enc(raw) : raw); mv.put("content", on ? "" : m.optString(1, "")); mv.put("model", on ? "" : m.optString(2, ""));
+                  d.update("messages", mv, "conv_id=? AND seq=?", new String[]{id, r[0]});
+                  if (!on && fts) d.execSQL("INSERT INTO msg_fts(content, conv_id, seq) VALUES(?,?,?)", new Object[]{m.optString(1, ""), id, Integer.parseInt(r[0])});
+                }
+                d.setTransactionSuccessful();
+                return true;
+              } catch (Exception e) { return false; }
+              finally { d.endTransaction(); }
+            }
+
+            @JavascriptInterface public String messages(String convId, int before, int count) {
+              try {
+                SQLiteDatabase d = getReadableDatabase();
+                if (one(d, "SELECT COUNT(*) FROM conversations WHERE id='" + convId.replace("'", "") + "' AND is_encrypted=1").equals("1") && !Crypto.unlocked.contains(convId)) return "[]";
+                int from = Math.max(0, before - count);
+                JSONArray m = new JSONArray();
+                try (Cursor q = d.rawQuery("SELECT raw FROM messages WHERE conv_id=? AND seq>=? AND seq<? ORDER BY seq", new String[]{convId, String.valueOf(from), String.valueOf(before)})) {
+                  while (q.moveToNext()) m.put(new JSONArray(dec(q.getString(0))));
+                }
+                return m.toString();
+              } catch (Exception e) { return "[]"; }
+            }
+
+            static String sens(String t) {
+              return t.toLowerCase().matches("(?s).*(health|medical|diagnos|medicine|religio|salary|income|password|bank|debt|sexual|political|vote).*") ? "sensitive" : "normal";
+            }
+
+            @JavascriptInterface public boolean save(String json) {
+              SQLiteDatabase d = getWritableDatabase();
+              d.beginTransaction();
+              try {
+                JSONObject in = new JSONObject(json);
+                long now = System.currentTimeMillis();
+                JSONArray changed = in.getJSONArray("changed");
+                for (int i = 0; i < changed.length(); i++) {
+                  JSONObject ch = changed.getJSONObject(i);
+                  String id = ch.getString("id");
+                  int off = ch.optInt("off", 0);
+                  boolean enc = ch.optBoolean("enc");
+                  JSONObject meta = ch.getJSONObject("meta");
+                  JSONArray msgs = ch.getJSONArray("m");
+                  ContentValues cv = new ContentValues();
+                  cv.put("id", id);
+                  cv.put("title", enc ? "Locked chat" : meta.optString("t", ""));
+                  cv.put("updated_at", now);
+                  cv.putNull("deleted_at");
+                  cv.put("archived", meta.optBoolean("a") ? 1 : 0);
+                  cv.put("pinned", meta.optBoolean("p") ? 1 : 0);
+                  cv.put("msg_count", off + msgs.length());
+                  cv.put("meta", enc ? Crypto.enc(meta.toString()) : meta.toString());
+                  cv.put("is_encrypted", enc ? 1 : 0);
+                  if (d.update("conversations", cv, "id=?", new String[]{id}) == 0) { cv.put("created_at", now); d.insert("conversations", null, cv); }
+                  d.delete("messages", "conv_id=? AND seq>=?", new String[]{id, String.valueOf(off)});
+                  if (fts) d.execSQL("DELETE FROM msg_fts WHERE conv_id=? AND seq>=?", new Object[]{id, off});
+                  for (int s = 0; s < msgs.length(); s++) {
+                    JSONArray m = msgs.getJSONArray(s);
+                    int seq = off + s;
+                    String content = m.optString(1, "");
+                    ContentValues mv = new ContentValues();
+                    mv.put("conv_id", id); mv.put("seq", seq); mv.put("id", id + ":" + seq);
+                    mv.put("role", "me".equals(m.optString(0)) ? "user" : "assistant");
+                    mv.put("content", enc ? "" : content);
+                    mv.put("ts", now);
+                    mv.put("model", enc ? "" : m.optString(2, ""));
+                    mv.put("status", "Thinking…".equals(content) ? "pending" : "done");
+                    mv.put("fmt", "text");
+                    mv.put("raw", enc ? Crypto.enc(m.toString()) : m.toString());
+                    d.insert("messages", null, mv);
+                    if (fts && !enc) d.execSQL("INSERT INTO msg_fts(content, conv_id, seq) VALUES(?,?,?)", new Object[]{content, id, seq});
+                  }
+                }
+                JSONArray live = in.getJSONArray("live");
+                StringBuilder ph = new StringBuilder(); String[] args = new String[live.length() + 1];
+                args[0] = String.valueOf(now);
+                for (int i = 0; i < live.length(); i++) { ph.append(i == 0 ? "?" : ",?"); args[i + 1] = live.getString(i); }
+                d.execSQL("UPDATE conversations SET deleted_at=? WHERE deleted_at IS NULL" + (live.length() > 0 ? " AND id NOT IN (" + ph + ")" : ""), args);
+                JSONArray mem = in.getJSONArray("mem");
+                Set<String> keep = new HashSet<>();
+                for (int i = 0; i < mem.length(); i++) {
+                  JSONArray m = mem.getJSONArray(i);
+                  String mid = m.optString(9, "");
+                  if (mid.isEmpty()) mid = "m" + now + "_" + i;
+                  keep.add(mid);
+                  String content = m.optString(1);
+                  ContentValues mv = new ContentValues();
+                  mv.put("mid", mid); mv.put("category", m.optString(0)); mv.put("content", content); mv.put("source", m.optString(2));
+                  mv.put("verified", m.optInt(3)); mv.put("pinned", m.optInt(4)); mv.put("status", m.optString(5, ""));
+                  mv.put("project", m.optString(6, "")); mv.put("updated_at", now); mv.put("sensitivity", sens(content)); mv.put("raw", m.toString());
+                  String oldText = null; int ver = 1;
+                  try (Cursor c = d.rawQuery("SELECT content, version FROM memories WHERE mid=?", new String[]{mid})) { if (c.moveToFirst()) { oldText = c.getString(0); ver = c.getInt(1); } }
+                  if (oldText == null) { mv.put("created_at", m.optLong(7, now)); mv.put("version", 1); d.insert("memories", null, mv); }
+                  else {
+                    if (!oldText.equals(content)) {
+                      ContentValues vv = new ContentValues();
+                      vv.put("mid", mid); vv.put("version", ver); vv.put("content", oldText); vv.put("changed_at", now); vv.put("reason", "edited");
+                      d.insert("memory_versions", null, vv);
+                      ver++;
+                    }
+                    mv.put("version", ver);
+                    d.update("memories", mv, "mid=?", new String[]{mid});
+                  }
+                }
+                Set<String> gone = new HashSet<>();
+                try (Cursor c = d.rawQuery("SELECT mid FROM memories", null)) { while (c.moveToNext()) if (!keep.contains(c.getString(0))) gone.add(c.getString(0)); }
+                for (String g : gone) { d.delete("memories", "mid=?", new String[]{g}); d.delete("memory_versions", "mid=?", new String[]{g}); }
+                ContentValues kv = new ContentValues();
+                kv.put("k", "settings"); kv.put("v", in.getJSONObject("settings").toString());
+                d.insertWithOnConflict("kv", null, kv, SQLiteDatabase.CONFLICT_REPLACE);
+                d.setTransactionSuccessful();
+                return true;
+              } catch (Exception e) { return false; }
+              finally { d.endTransaction(); }
+            }
+
+            @JavascriptInterface public String search(String q, int limit) {
+              String t = q == null ? "" : q.replaceAll("[^\\p{L}\\p{N} ]", " ").trim();
+              if (t.isEmpty()) return "[]";
+              SQLiteDatabase d = getReadableDatabase();
+              JSONArray out = new JSONArray();
+              try {
+                if (fts) {
+                  StringBuilder mq = new StringBuilder();
+                  for (String w : t.split("\\s+")) mq.append(mq.length() == 0 ? "" : " ").append(w).append("*");
+                  try (Cursor c = d.rawQuery("SELECT conv_id, seq, snippet(msg_fts, '[', ']', '…', -1, 12), (SELECT title FROM conversations WHERE id=msg_fts.conv_id) FROM msg_fts WHERE msg_fts MATCH ? AND conv_id IN (SELECT id FROM conversations WHERE deleted_at IS NULL) LIMIT ?", new String[]{mq.toString(), String.valueOf(limit)})) {
+                    while (c.moveToNext()) out.put(hit(c));
+                  }
+                  return out.toString();
+                }
+              } catch (Exception e) { out = new JSONArray(); }
+              try (Cursor c = d.rawQuery("SELECT m.conv_id, m.seq, substr(m.content,1,90), c.title FROM messages m JOIN conversations c ON c.id=m.conv_id WHERE c.deleted_at IS NULL AND m.content LIKE ? LIMIT ?", new String[]{"%" + t + "%", String.valueOf(limit)})) {
+                while (c.moveToNext()) out.put(hit(c));
+              } catch (Exception e) { return "[]"; }
+              return out.toString();
+            }
+
+            static JSONObject hit(Cursor c) throws Exception {
+              JSONObject o = new JSONObject();
+              o.put("id", c.getString(0)); o.put("seq", c.getInt(1)); o.put("snip", c.getString(2)); o.put("title", c.getString(3));
+              return o;
+            }
+
+            @JavascriptInterface public String deleted() {
+              try {
+                SQLiteDatabase d = getReadableDatabase(); JSONArray a = new JSONArray();
+                try (Cursor c = d.rawQuery("SELECT id, title, msg_count, deleted_at FROM conversations WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC", null)) {
+                  while (c.moveToNext()) { JSONObject o = new JSONObject(); o.put("id", c.getString(0)); o.put("title", c.getString(1)); o.put("n", c.getInt(2)); o.put("at", c.getLong(3)); a.put(o); }
+                }
+                return a.toString();
+              } catch (Exception e) { return "[]"; }
+            }
+
+            @JavascriptInterface public String recover(String id) {
+              try {
+                SQLiteDatabase d = getWritableDatabase(); String meta = null;
+                try (Cursor c = d.rawQuery("SELECT meta FROM conversations WHERE id=? AND deleted_at IS NOT NULL", new String[]{id})) { if (c.moveToFirst()) meta = c.getString(0); }
+                if (meta == null) return "";
+                JSONObject o = Crypto.isEnc(meta) ? stub(id, false, false) : conv(d, id, meta, PAGE);
+                ContentValues cv = new ContentValues(); cv.putNull("deleted_at");
+                d.update("conversations", cv, "id=?", new String[]{id});
+                return o.toString();
+              } catch (Exception e) { return ""; }
+            }
+
+            @JavascriptInterface public boolean purge(String id) {
+              try {
+                SQLiteDatabase d = getWritableDatabase();
+                int n = d.delete("conversations", "id=? AND deleted_at IS NOT NULL", new String[]{id});
+                if (fts) d.execSQL("DELETE FROM msg_fts WHERE conv_id=?", new Object[]{id});
+                return n > 0;
+              } catch (Exception e) { return false; }
+            }
+
+            @JavascriptInterface public boolean wipeAll() {
+              SQLiteDatabase d = getWritableDatabase();
+              try {
+                d.beginTransaction();
+                for (String t : new String[]{"messages", "conversations", "memory_versions", "memories", "doc_chunks", "documents", "attachments", "kv"}) d.execSQL("DELETE FROM " + t);
+                if (fts) d.execSQL("DELETE FROM msg_fts");
+                if (cfts) d.execSQL("DELETE FROM chunk_fts");
+                d.setTransactionSuccessful();
+                d.endTransaction();
+                d.execSQL("VACUUM");
+                java.io.File[] ofs = new java.io.File(ctx.getFilesDir(), "docs").listFiles(); if (ofs != null) for (java.io.File f : ofs) f.delete();
+                return true;
+              } catch (Exception e) { try { d.endTransaction(); } catch (Exception ignored) {} return false; }
+            }
+
+                boolean cfts = false;
+
+            public boolean addDoc(String id, String name, String mime, long size, String kind, boolean keep, String hash, java.util.List<String[]> rows) {
+              SQLiteDatabase d = getWritableDatabase(); d.beginTransaction();
+              try {
+                long total = 0; for (String[] r : rows) total += r[1].length();
+                ContentValues v = new ContentValues();
+                v.put("id", id); v.put("name", name); v.put("mime", mime); v.put("size", size); v.put("imported_at", System.currentTimeMillis());
+                v.put("kind", kind); v.put("keep_original", keep ? 1 : 0); v.put("status", "ready"); v.put("hash", hash); v.put("text_len", total);
+                d.insertOrThrow("documents", null, v);
+                int idx = 0;
+                for (String[] r : rows) {
+                  ContentValues c = new ContentValues();
+                  c.put("doc_id", id); c.put("idx", idx); c.put("text", r[1]); c.put("page", Integer.parseInt(r[0]));
+                  d.insertOrThrow("doc_chunks", null, c);
+                  if (cfts) d.execSQL("INSERT INTO chunk_fts(content, doc_id, idx) VALUES(?,?,?)", new Object[]{r[1], id, idx});
+                  idx++;
+                }
+                d.setTransactionSuccessful();
+                return true;
+              } catch (Exception e) { return false; }
+              finally { d.endTransaction(); }
+            }
+
+            public String docs() {
+              try {
+                SQLiteDatabase d = getReadableDatabase(); JSONArray a = new JSONArray();
+                try (Cursor c = d.rawQuery("SELECT id, name, size, kind, keep_original, imported_at, (SELECT COUNT(*) FROM doc_chunks WHERE doc_id=documents.id), (SELECT MAX(page) FROM doc_chunks WHERE doc_id=documents.id) FROM documents ORDER BY imported_at DESC", null)) {
+                  while (c.moveToNext()) {
+                    JSONObject o = new JSONObject();
+                    o.put("id", c.getString(0)); o.put("name", c.getString(1)); o.put("size", c.getLong(2)); o.put("kind", c.getString(3));
+                    o.put("keep", c.getInt(4) == 1); o.put("at", c.getLong(5)); o.put("chunks", c.getInt(6)); o.put("pages", c.getInt(7));
+                    a.put(o);
+                  }
+                }
+                return a.toString();
+              } catch (Exception e) { return "[]"; }
+            }
+
+            public boolean removeDoc(String id) {
+              try {
+                SQLiteDatabase d = getWritableDatabase();
+                int n = d.delete("documents", "id=?", new String[]{id});
+                if (cfts) d.execSQL("DELETE FROM chunk_fts WHERE doc_id=?", new Object[]{id});
+                java.io.File[] fs = new java.io.File(ctx.getFilesDir(), "docs").listFiles();
+                if (fs != null) for (java.io.File f : fs) if (f.getName().startsWith(id + "_")) f.delete();
+                return n > 0;
+              } catch (Exception e) { return false; }
+            }
+
+            public String chunkSearch(String q, int limit, String ids) {
+              try {
+                String t = q == null ? "" : q.replaceAll("[^\\p{L}\\p{N} ]", " ").trim();
+                java.util.List<String> ws = new java.util.ArrayList<>();
+                for (String w : t.split("\\s+")) if (w.length() >= 3 && !ws.contains(w)) ws.add(w);
+                if (ws.isEmpty()) return "[]";
+                if (ws.size() > 8) ws = ws.subList(0, 8);
+                SQLiteDatabase d = getReadableDatabase();
+                java.util.List<String> idl = new java.util.ArrayList<>();
+                if (ids != null && !ids.isEmpty()) for (String x : ids.split(",")) idl.add(x);
+                String filter = ""; java.util.List<String> args = new java.util.ArrayList<>();
+                if (!idl.isEmpty()) { StringBuilder p = new StringBuilder(); for (String x : idl) { p.append(p.length() == 0 ? "?" : ",?"); } filter = " AND doc_id IN (" + p + ")"; }
+                java.util.List<Object[]> cand = new java.util.ArrayList<>();
+                boolean done = false;
+                if (cfts) {
+                  try {
+                    StringBuilder mq = new StringBuilder();
+                    for (String w : ws) mq.append(mq.length() == 0 ? "" : " OR ").append(w).append("*");
+                    args.add(mq.toString()); args.addAll(idl);
+                    try (Cursor c = d.rawQuery("SELECT doc_id, idx, content, (SELECT name FROM documents WHERE id=chunk_fts.doc_id), (SELECT page FROM doc_chunks WHERE doc_id=chunk_fts.doc_id AND idx=chunk_fts.idx) FROM chunk_fts WHERE chunk_fts MATCH ?" + filter + " LIMIT 80", args.toArray(new String[0]))) {
+                      while (c.moveToNext()) cand.add(new Object[]{c.getString(0), c.getInt(1), c.getString(2), c.getString(3), c.getInt(4)});
+                    }
+                    done = true;
+                  } catch (Exception e) { cand.clear(); }
+                }
+                if (!done) {
+                  StringBuilder w = new StringBuilder(); args.clear();
+                  for (String x : ws) { w.append(w.length() == 0 ? "" : " OR ").append("c.text LIKE ?"); args.add("%" + x + "%"); }
+                  String f2 = ""; if (!idl.isEmpty()) { StringBuilder p = new StringBuilder(); for (String x : idl) { p.append(p.length() == 0 ? "?" : ",?"); args.add(x); } f2 = " AND c.doc_id IN (" + p + ")"; }
+                  try (Cursor c = d.rawQuery("SELECT c.doc_id, c.idx, c.text, d.name, c.page FROM doc_chunks c JOIN documents d ON d.id=c.doc_id WHERE (" + w + ")" + f2 + " LIMIT 80", args.toArray(new String[0]))) {
+                    while (c.moveToNext()) cand.add(new Object[]{c.getString(0), c.getInt(1), c.getString(2), c.getString(3), c.getInt(4)});
+                  }
+                }
+                final java.util.List<String> fw = ws;
+                java.util.List<Object[]> scored = new java.util.ArrayList<>();
+                for (Object[] r : cand) {
+                  String low = ((String) r[2]).toLowerCase(); int s = 0;
+                  for (String w : fw) if (low.contains(w.toLowerCase())) s++;
+                  scored.add(new Object[]{s, r});
+                }
+                java.util.Collections.sort(scored, (a, b) -> (Integer) b[0] - (Integer) a[0]);
+                JSONArray out = new JSONArray();
+                for (int i = 0; i < Math.min(limit, scored.size()); i++) {
+                  Object[] r = (Object[]) scored.get(i)[1];
+                  JSONObject o = new JSONObject();
+                  o.put("doc", r[0]); o.put("text", r[2]); o.put("name", r[3]); o.put("page", r[4]);
+                  out.put(o);
+                }
+                return out.toString();
+              } catch (Exception e) { return "[]"; }
+            }
+
+            static void premigrate(Context c) {
+              try {
+                java.io.File f = c.getDatabasePath("aria.db");
+                if (!f.exists()) return;
+                SQLiteDatabase r = SQLiteDatabase.openDatabase(f.getPath(), null, SQLiteDatabase.OPEN_READONLY);
+                int v = r.getVersion(); r.close();
+                java.io.File b = new java.io.File(f.getPath() + ".pre-v" + v + ".bak");
+                if (v > 0 && v < VERSION && !b.exists()) {
+                  try (java.io.FileInputStream in = new java.io.FileInputStream(f); java.io.FileOutputStream o = new java.io.FileOutputStream(b)) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                  }
+                }
+              } catch (Exception ignored) {}
+            }
+
+            @JavascriptInterface public String exportAll() {
+              try {
+                SQLiteDatabase d = getReadableDatabase();
+                JSONObject out = new JSONObject();
+                out.put("app", "Aria"); out.put("format", 1); out.put("exported", new java.util.Date().toString());
+                JSONArray chats = new JSONArray();
+                try (Cursor c = d.rawQuery("SELECT id, meta FROM conversations WHERE deleted_at IS NULL AND is_encrypted=0 ORDER BY created_at, rowid", null)) {
+                  while (c.moveToNext()) chats.put(conv(d, c.getString(0), c.getString(1), 0));
+                }
+                JSONArray mem = new JSONArray();
+                try (Cursor c = d.rawQuery("SELECT raw FROM memories ORDER BY id", null)) { while (c.moveToNext()) mem.put(new JSONArray(c.getString(0))); }
+                out.put("chats", chats); out.put("mem", mem);
+                return out.toString();
+              } catch (Exception e) { return "{\"error\":\"export failed\"}"; }
+            }
+
+            JSONArray selfTest() {
+              JSONArray out = new JSONArray();
+              SQLiteDatabase d = getWritableDatabase();
+              d.beginTransaction();
+              try {
+                SelfTest.add(out, "Database opens and passes its integrity check", () -> { String s = stats(); if (!s.contains("Integrity: ok")) throw new Exception(s); return s; });
+                final String id = "selftest-1", word = "zqxselfword";
+                SelfTest.add(out, "Chats and messages can be saved and found by search", () -> {
+                  ContentValues cv = new ContentValues();
+                  cv.put("id", id); cv.put("title", "t"); cv.put("created_at", 1L); cv.put("updated_at", 1L); cv.put("msg_count", 3); cv.put("meta", "{\"t\":\"t\"}");
+                  d.insert("conversations", null, cv);
+                  for (int s = 0; s < 3; s++) {
+                    ContentValues mv = new ContentValues();
+                    mv.put("conv_id", id); mv.put("seq", s); mv.put("id", id + ":" + s); mv.put("role", "user"); mv.put("content", s == 2 ? word + " hello" : "m" + s);
+                    mv.put("raw", new JSONArray().put("me").put(s == 2 ? word + " hello" : "m" + s).toString());
+                    d.insert("messages", null, mv);
+                    if (fts) d.execSQL("INSERT INTO msg_fts(content, conv_id, seq) VALUES(?,?,?)", new Object[]{s == 2 ? word + " hello" : "m" + s, id, s});
+                  }
+                  if (!search(word, 5).contains(id)) throw new Exception("search did not find the test message");
+                  return fts ? "Fast search works" : "Basic search works";
+                });
+                SelfTest.add(out, "Long chats load in pages", () -> {
+                  JSONObject o = conv(d, id, "{\"t\":\"t\"}", 2);
+                  if (o.getInt("off") != 1 || o.getJSONArray("m").length() != 2) throw new Exception("paging gave " + o.getInt("off") + "/" + o.getJSONArray("m").length());
+                  return "Loaded the last 2 of 3 messages";
+                });
+                SelfTest.add(out, "Deleted chats can be recovered", () -> {
+                  d.execSQL("UPDATE conversations SET deleted_at=? WHERE id=?", new Object[]{System.currentTimeMillis(), id});
+                  if (!deleted().contains(id)) throw new Exception("not listed as deleted");
+                  if (recover(id).isEmpty()) throw new Exception("recover failed");
+                  return "Deleted, listed, recovered";
+                });
+                SelfTest.add(out, "Locked chats: stored scrambled, hidden from search, restored", () -> {
+                  if (!convert(id, true)) throw new Exception("could not protect");
+                  try (Cursor c = d.rawQuery("SELECT content, raw FROM messages WHERE conv_id=?", new String[]{id})) {
+                    while (c.moveToNext()) if (!c.getString(0).isEmpty() || !Crypto.isEnc(c.getString(1))) throw new Exception("plain text is still stored");
+                  }
+                  if (search(word, 5).contains(id)) throw new Exception("locked chat appears in search");
+                  if (!convert(id, false)) throw new Exception("could not remove protection");
+                  if (!search(word, 5).contains(id)) throw new Exception("search lost the chat after unprotecting");
+                  return "Scrambled in storage, not searchable, restored exactly";
+                });
+                SelfTest.add(out, "Documents: save, search with page, remove", () -> {
+                  java.util.List<String[]> rows = Docs.chunk(java.util.Arrays.asList("First page about astronomy.\n\nThe zqxdocword planet is red."));
+                  if (!addDoc("selftest-d", "Test.txt", "text/plain", 10, "text", false, "x", rows)) throw new Exception("could not save");
+                  String r = chunkSearch("zqxdocword planet", 3, "");
+                  if (!r.contains("Test.txt")) throw new Exception("document search found nothing");
+                  if (!removeDoc("selftest-d")) throw new Exception("could not remove");
+                  return "Saved, found with its name, removed";
+                });
+              } catch (Throwable e) { SelfTest.add(out, "Database self-test", () -> { throw new Exception(String.valueOf(e)); }); }
+              finally { d.endTransaction(); }
+              return out;
+            }
+
+          @JavascriptInterface public String history() {
+              try {
+                SQLiteDatabase d = getReadableDatabase(); JSONArray a = new JSONArray();
+                try (Cursor c = d.rawQuery("SELECT mid, content FROM memories WHERE version>1 ORDER BY updated_at DESC", null)) {
+                  while (c.moveToNext()) {
+                    JSONObject o = new JSONObject(); String mid = c.getString(0); o.put("mid", mid); o.put("now", c.getString(1)); JSONArray v = new JSONArray();
+                    try (Cursor q = d.rawQuery("SELECT version, content, changed_at FROM memory_versions WHERE mid=? ORDER BY version DESC", new String[]{mid})) {
+                      while (q.moveToNext()) { JSONObject x = new JSONObject(); x.put("v", q.getInt(0)); x.put("text", q.getString(1)); x.put("at", q.getLong(2)); v.put(x); }
+                    }
+                    o.put("versions", v); a.put(o);
+                  }
+                }
+                return a.toString();
+              } catch (Exception e) { return "[]"; }
+            }
+
+          @JavascriptInterface public String usage() {
+              try {
+                SQLiteDatabase d = getReadableDatabase(); JSONObject o = new JSONObject();
+                o.put("bytes", ctx.getDatabasePath("aria.db").length());
+                o.put("chats", Long.parseLong(one(d, "SELECT COUNT(*) FROM conversations WHERE deleted_at IS NULL")));
+                o.put("deleted", Long.parseLong(one(d, "SELECT COUNT(*) FROM conversations WHERE deleted_at IS NOT NULL")));
+                o.put("messages", Long.parseLong(one(d, "SELECT COUNT(*) FROM messages")));
+                o.put("memories", Long.parseLong(one(d, "SELECT COUNT(*) FROM memories")));
+                o.put("search", fts);
+                o.put("docs", Long.parseLong(one(d, "SELECT COUNT(*) FROM documents")));
+                o.put("docBytes", Long.parseLong(one(d, "SELECT COALESCE(SUM(size),0) FROM documents")));
+                return o.toString();
+              } catch (Exception e) { return "{}"; }
+            }
+
+            @JavascriptInterface public String stats() {
+              try {
+                SQLiteDatabase d = getReadableDatabase();
+                String ic = "?";
+                try (Cursor c = d.rawQuery("PRAGMA integrity_check", null)) { if (c.moveToFirst()) ic = c.getString(0); }
+                return one(d, "SELECT COUNT(*) FROM conversations WHERE deleted_at IS NULL") + " chats, " + one(d, "SELECT COUNT(*) FROM messages") + " messages, "
+                  + one(d, "SELECT COUNT(*) FROM memories") + " memories. Integrity: " + ic + ". Search: " + (fts ? "fast" : "basic");
+              } catch (Exception e) { return "Database error: " + e.getMessage(); }
+            }
+
+            static String one(SQLiteDatabase d, String q) {
+              try (Cursor c = d.rawQuery(q, null)) { return c.moveToFirst() ? c.getString(0) : "0"; }
+            }
+          }
+          EOF
+          cat > app/src/main/java/app/aria/test/Docs.java <<'EOF'
+          package app.aria.test;
+          import android.content.Context;
+          import android.database.Cursor;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Color;
+          import android.graphics.pdf.PdfRenderer;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.OpenableColumns;
+          import com.googlecode.tesseract.android.TessBaseAPI;
+          import com.tom_roush.pdfbox.android.PDFBoxResourceLoader;
+          import com.tom_roush.pdfbox.pdmodel.PDDocument;
+          import com.tom_roush.pdfbox.text.PDFTextStripper;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.security.MessageDigest;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+
+          public class Docs {
+            interface Notify { void js(String code); }
+            static final int MAX_PAGES = 80, MAX_OCR_PAGES = 40;
+            static final long MAX_BYTES = 25L * 1024 * 1024;
+            static final String URDU_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/urd.traineddata";
+            final Context ctx; final Db db; final Notify n;
+            boolean pdfInit = false;
+
+            Docs(Context c, Db d, Notify notify) { ctx = c; db = d; n = notify; }
+
+            File tessRoot() { return new File(ctx.getFilesDir(), "tess"); }
+            boolean hasLang(String l) { return new File(tessRoot(), "tessdata/" + l + ".traineddata").length() > 100000; }
+
+            void ensureEnglish() throws Exception {
+              File f = new File(tessRoot(), "tessdata/eng.traineddata");
+              if (f.length() > 100000) return;
+              f.getParentFile().mkdirs();
+              try (InputStream in = ctx.getAssets().open("tessdata/eng.traineddata"); OutputStream o = new FileOutputStream(f)) { copy(in, o); }
+            }
+
+            static void copy(InputStream in, OutputStream o) throws Exception {
+              byte[] b = new byte[65536]; int r;
+              while ((r = in.read(b)) > 0) o.write(b, 0, r);
+            }
+
+            static String readAll(InputStream in, long max) throws Exception {
+              ByteArrayOutputStream o = new ByteArrayOutputStream();
+              byte[] b = new byte[65536]; int r; long t = 0;
+              while ((r = in.read(b)) > 0) { o.write(b, 0, r); t += r; if (t > max) break; }
+              return o.toString("UTF-8");
+            }
+
+            String ocr(Bitmap bmp) {
+              TessBaseAPI api = new TessBaseAPI();
+              try {
+                ensureEnglish();
+                String langs = hasLang("urd") ? "eng+urd" : "eng";
+                if (!api.init(tessRoot().getPath(), langs)) return "";
+                api.setImage(bmp);
+                String t = api.getUTF8Text();
+                return t == null ? "" : t;
+              } catch (Throwable e) { return ""; }
+              finally { try { api.recycle(); } catch (Throwable ignored) {} }
+            }
+
+            static boolean garbled(String s) {
+              int a = 0, l = 0;
+              for (int i = 0; i < s.length(); i++) { char c = s.charAt(i); if (Character.isLetter(c)) { l++; if ((c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF)) a++; } }
+              return l > 20 && a * 5 > l;
+            }
+
+            List<String> pdf(Uri uri) {
+              List<String> out = new ArrayList<>();
+              try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+                if (!pdfInit) { PDFBoxResourceLoader.init(ctx); pdfInit = true; }
+                try (PDDocument doc = PDDocument.load(in)) {
+                  int pages = Math.min(doc.getNumberOfPages(), MAX_PAGES);
+                  PDFTextStripper st = new PDFTextStripper();
+                  for (int p = 1; p <= pages; p++) {
+                    st.setStartPage(p); st.setEndPage(p);
+                    out.add(st.getText(doc));
+                    if (p % 5 == 0) n.js("toast('Reading page " + p + " of " + pages + "...')");
+                  }
+                }
+              } catch (Throwable e) { out.clear(); }
+              int total = 0; boolean bad = false;
+              for (String s : out) { total += s.trim().length(); if (garbled(s)) bad = true; }
+              boolean scanned = out.isEmpty() || total < 30 * Math.max(1, out.size() / 3);
+              if (scanned || (bad && hasLang("urd"))) {
+                List<String> ocr = pdfOcr(uri);
+                if (!ocr.isEmpty()) return ocr;
+              }
+              return out;
+            }
+
+            List<String> pdfOcr(Uri uri) {
+              List<String> out = new ArrayList<>();
+              File tmp = null;
+              try {
+                tmp = File.createTempFile("pdf", ".pdf", ctx.getCacheDir());
+                try (InputStream in = ctx.getContentResolver().openInputStream(uri); OutputStream o = new FileOutputStream(tmp)) { copy(in, o); }
+                try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY); PdfRenderer r = new PdfRenderer(fd)) {
+                  int pages = Math.min(r.getPageCount(), MAX_OCR_PAGES);
+                  for (int p = 0; p < pages; p++) {
+                    try (PdfRenderer.Page page = r.openPage(p)) {
+                      float scale = 1500f / page.getWidth();
+                      Bitmap b = Bitmap.createBitmap((int) (page.getWidth() * scale), (int) (page.getHeight() * scale), Bitmap.Config.ARGB_8888);
+                      b.eraseColor(Color.WHITE);
+                      page.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                      out.add(ocr(b));
+                      b.recycle();
+                    }
+                    n.js("toast('Reading scanned page " + (p + 1) + " of " + pages + "...')");
+                  }
+                }
+              } catch (Throwable e) { out.clear(); }
+              finally { if (tmp != null) tmp.delete(); }
+              return out;
+            }
+
+            String docx(Uri uri) throws Exception {
+              try (ZipInputStream z = new ZipInputStream(ctx.getContentResolver().openInputStream(uri))) {
+                ZipEntry e;
+                while ((e = z.getNextEntry()) != null) {
+                  if (e.getName().equals("word/document.xml")) {
+                    String x = readAll(z, 30000000L);
+                    return x.replace("</w:p>", "\n").replace("<w:tab/>", "\t").replace("<w:br/>", "\n").replaceAll("<[^>]+>", "")
+                      .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'");
+                  }
+                }
+              }
+              return "";
+            }
+
+            String image(Uri uri) throws Exception {
+              BitmapFactory.Options o = new BitmapFactory.Options(); o.inJustDecodeBounds = true;
+              try (InputStream in = ctx.getContentResolver().openInputStream(uri)) { BitmapFactory.decodeStream(in, null, o); }
+              int s = 1; while (Math.max(o.outWidth, o.outHeight) / s > 2200) s *= 2;
+              BitmapFactory.Options d = new BitmapFactory.Options(); d.inSampleSize = s;
+              Bitmap b;
+              try (InputStream in = ctx.getContentResolver().openInputStream(uri)) { b = BitmapFactory.decodeStream(in, null, d); }
+              if (b == null) return "";
+              String t = ocr(b); b.recycle(); return t;
+            }
+
+            static List<String[]> chunk(List<String> pages) {
+              List<String[]> out = new ArrayList<>();
+              for (int p = 0; p < pages.size(); p++) {
+                StringBuilder cur = new StringBuilder();
+                for (String para : pages.get(p).replace("\r", "").split("\n+")) {
+                  para = para.trim();
+                  if (para.isEmpty()) continue;
+                  while (para.length() > 800) { flush(out, p, cur); out.add(new String[]{String.valueOf(p + 1), para.substring(0, 700)}); para = para.substring(700); }
+                  if (cur.length() + para.length() > 700 && cur.length() > 0) {
+                    String tail = cur.length() > 80 ? cur.substring(cur.length() - 80) : "";
+                    flush(out, p, cur); cur.append(tail);
+                  }
+                  cur.append(cur.length() > 0 ? " " : "").append(para);
+                }
+                flush(out, p, cur);
+              }
+              return out;
+            }
+
+            static void flush(List<String[]> out, int p, StringBuilder cur) {
+              if (cur.toString().trim().length() > 0) out.add(new String[]{String.valueOf(p + 1), cur.toString().trim()});
+              cur.setLength(0);
+            }
+
+            void process(Uri uri, boolean keep) {
+              String name = "document", mime = "";
+              long size = 0;
+              try (Cursor c = ctx.getContentResolver().query(uri, null, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                  int a = c.getColumnIndex(OpenableColumns.DISPLAY_NAME), b = c.getColumnIndex(OpenableColumns.SIZE);
+                  if (a >= 0) name = c.getString(a);
+                  if (b >= 0) size = c.getLong(b);
+                }
+              } catch (Exception ignored) {}
+              mime = String.valueOf(ctx.getContentResolver().getType(uri));
+              String low = name.toLowerCase();
+              if (size > MAX_BYTES) { n.js("toast('That file is too large (limit 25 MB).')"); return; }
+              n.js("toast('Reading " + name.replace("'", " ") + "...')");
+              try {
+                List<String> pages = new ArrayList<>(); String kind;
+                if (low.endsWith(".pdf") || mime.contains("pdf")) { kind = "pdf"; pages = pdf(uri); }
+                else if (low.endsWith(".docx")) { kind = "docx"; pages.add(docx(uri)); }
+                else if (low.endsWith(".txt") || low.endsWith(".md") || low.endsWith(".csv") || mime.startsWith("text/")) {
+                  kind = "text"; try (InputStream in = ctx.getContentResolver().openInputStream(uri)) { pages.add(readAll(in, 5000000L)); }
+                }
+                else if (mime.startsWith("image/")) { kind = "image"; pages.add(image(uri)); }
+                else { n.js("toast('This kind of file is not supported yet.')"); return; }
+                int total = 0; for (String s : pages) total += s.trim().length();
+                if (total < 5) { n.js("toast('I could not read any text in that file. Your original file is untouched.')"); return; }
+                String id = "d" + System.currentTimeMillis();
+                List<String[]> rows = chunk(pages);
+                String hash = "";
+                try { MessageDigest md = MessageDigest.getInstance("SHA-256"); byte[] h = md.digest(pages.toString().getBytes("UTF-8")); StringBuilder sb = new StringBuilder(); for (int i = 0; i < 8; i++) sb.append(String.format("%02x", h[i])); hash = sb.toString(); } catch (Exception ignored) {}
+                if (!db.addDoc(id, name, mime, size, kind, keep, hash, rows)) { n.js("toast('Could not save the document. Your original file is untouched.')"); return; }
+                if (keep) {
+                  try {
+                    File dir = new File(ctx.getFilesDir(), "docs"); dir.mkdirs();
+                    try (InputStream in = ctx.getContentResolver().openInputStream(uri); OutputStream o = new FileOutputStream(new File(dir, id + "_" + name.replaceAll("[^A-Za-z0-9._-]", "_")))) { copy(in, o); }
+                  } catch (Exception e) { n.js("toast('Saved the text, but could not keep a copy of the original.')"); }
+                }
+                n.js("A.docdone('" + id + "','" + name.replace("\\", " ").replace("'", " ") + "'," + rows.size() + ")");
+              } catch (Throwable e) { n.js("toast('Could not read that file: " + String.valueOf(e.getMessage()).replace("'", " ") + "')"); }
+            }
+
+            long urduSize() {
+              try {
+                HttpURLConnection c = (HttpURLConnection) new URL(URDU_URL).openConnection();
+                c.setRequestMethod("HEAD"); c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                return c.getContentLengthLong();
+              } catch (Exception e) { return -1; }
+            }
+
+            void downloadUrdu() {
+              new Thread(() -> {
+                File dir = new File(tessRoot(), "tessdata"); dir.mkdirs();
+                File tmp = new File(dir, "urd.traineddata.part"), fin = new File(dir, "urd.traineddata");
+                try {
+                  n.js("toast('Downloading Urdu reading...')");
+                  HttpURLConnection c = (HttpURLConnection) new URL(URDU_URL).openConnection();
+                  c.setConnectTimeout(15000); c.setReadTimeout(30000);
+                  try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(tmp)) { copy(in, o); }
+                  if (tmp.length() < 100000) { tmp.delete(); n.js("toast('The download looks incomplete. Try again later.')"); return; }
+                  if (fin.exists()) fin.delete();
+                  tmp.renameTo(fin);
+                  n.js("toast('Urdu reading is ready.'); A.docs()");
+                } catch (Exception e) { tmp.delete(); n.js("toast('Could not download Urdu reading. Check your internet and try again.')"); }
+              }).start();
+            }
+          }
+          EOF
+          cat > app/src/main/java/app/aria/test/Crypto.java <<'EOF'
+          package app.aria.test;
+          import android.security.keystore.KeyGenParameterSpec;
+          import android.security.keystore.KeyProperties;
+          import android.util.Base64;
+          import java.security.KeyStore;
+          import java.util.Collections;
+          import java.util.HashSet;
+          import java.util.Set;
+          import javax.crypto.Cipher;
+          import javax.crypto.KeyGenerator;
+          import javax.crypto.SecretKey;
+          import javax.crypto.spec.GCMParameterSpec;
+
+          public class Crypto {
+            static final String ALIAS = "aria_chat_key_v1";
+            static final Set<String> unlocked = Collections.synchronizedSet(new HashSet<String>());
+            static final Set<String> allowed = Collections.synchronizedSet(new HashSet<String>());
+
+            static SecretKey key() throws Exception {
+              KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+              ks.load(null);
+              if (!ks.containsAlias(ALIAS)) {
+                KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                kg.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                  .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                  .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                  .setKeySize(256).build());
+                kg.generateKey();
+              }
+              return (SecretKey) ks.getKey(ALIAS, null);
+            }
+
+            static boolean isEnc(String s) { return s != null && s.startsWith("e1:"); }
+
+            static String enc(String plain) throws Exception {
+              Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+              c.init(Cipher.ENCRYPT_MODE, key());
+              byte[] ct = c.doFinal(plain.getBytes("UTF-8"));
+              return "e1:" + Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP);
+            }
+
+            static String dec(String s) throws Exception {
+              if (!isEnc(s)) return s;
+              String[] p = s.split(":");
+              Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+              c.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(p[1], Base64.NO_WRAP)));
+              return new String(c.doFinal(Base64.decode(p[2], Base64.NO_WRAP)), "UTF-8");
+            }
+          }
+          EOF
+          cat > app/src/main/java/app/aria/test/Backups.java <<'EOF'
+          package app.aria.test;
+          import android.content.Context;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.provider.DocumentsContract;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.security.MessageDigest;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Date;
+          import java.util.List;
+          import java.util.Locale;
+          import org.json.JSONObject;
+
+          public class Backups {
+            final Context ctx;
+            Backups(Context c) { ctx = c; }
+
+            android.content.SharedPreferences sp() { return ctx.getSharedPreferences("bk", 0); }
+            boolean hasFolder() { return sp().getString("uri", "").length() > 0; }
+            void setFolder(Uri u) { sp().edit().putString("uri", u.toString()).apply(); }
+            Uri tree() { return Uri.parse(sp().getString("uri", "")); }
+            Uri parent() { return DocumentsContract.buildDocumentUriUsingTree(tree(), DocumentsContract.getTreeDocumentId(tree())); }
+
+            boolean due() {
+              int days = sp().getInt("days", 0);
+              return days > 0 && hasFolder() && System.currentTimeMillis() - sp().getLong("last", 0) > days * 86400000L - 3600000L;
+            }
+
+            List<String[]> files() throws Exception {
+              Uri kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree(), DocumentsContract.getTreeDocumentId(tree()));
+              List<String[]> out = new ArrayList<>();
+              try (Cursor c = ctx.getContentResolver().query(kids, new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+                while (c != null && c.moveToNext()) {
+                  String n = c.getString(1);
+                  if (n != null && n.startsWith("aria-backup-") && n.endsWith(".json")) out.add(new String[]{c.getString(0), n});
+                }
+              }
+              Collections.sort(out, (a, b) -> b[1].compareTo(a[1]));
+              return out;
+            }
+
+            static byte[] readAll(InputStream in) throws Exception {
+              ByteArrayOutputStream o = new ByteArrayOutputStream();
+              byte[] b = new byte[65536]; int r;
+              while ((r = in.read(b)) > 0) o.write(b, 0, r);
+              return o.toByteArray();
+            }
+
+            static String sha(byte[] b) throws Exception {
+              byte[] h = MessageDigest.getInstance("SHA-256").digest(b);
+              StringBuilder s = new StringBuilder();
+              for (byte x : h) s.append(String.format("%02x", x));
+              return s.toString();
+            }
+
+            String backupNow(String json) {
+              if (!hasFolder()) return "Choose a backup folder first.";
+              try {
+                byte[] data = json.getBytes("UTF-8");
+                String name = "aria-backup-" + new SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(new Date()) + ".json";
+                Uri f = DocumentsContract.createDocument(ctx.getContentResolver(), parent(), "application/json", name);
+                if (f == null) return "Could not create the backup file.";
+                try (OutputStream o = ctx.getContentResolver().openOutputStream(f, "wt")) { o.write(data); }
+                byte[] back;
+                try (InputStream in = ctx.getContentResolver().openInputStream(f)) { back = readAll(in); }
+                if (!sha(back).equals(sha(data))) {
+                  DocumentsContract.deleteDocument(ctx.getContentResolver(), f);
+                  return "The backup could not be verified, so it was removed. Nothing else was changed.";
+                }
+                sp().edit().putLong("last", System.currentTimeMillis()).apply();
+                int keep = sp().getInt("keep", 5);
+                List<String[]> fs = files();
+                for (int i = keep; i < fs.size(); i++)
+                  DocumentsContract.deleteDocument(ctx.getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree(), fs.get(i)[0]));
+                return "ok:" + name;
+              } catch (Exception e) { return "Backup failed: " + e.getMessage(); }
+            }
+
+            String check() {
+              if (!hasFolder()) return "Choose a backup folder first.";
+              try {
+                List<String[]> fs = files();
+                if (fs.isEmpty()) return "There is no backup in the folder yet.";
+                Uri f = DocumentsContract.buildDocumentUriUsingTree(tree(), fs.get(0)[0]);
+                byte[] b;
+                try (InputStream in = ctx.getContentResolver().openInputStream(f)) { b = readAll(in); }
+                JSONObject o = new JSONObject(new String(b, "UTF-8"));
+                if (!"Aria".equals(o.optString("app"))) return "The newest file is not an Aria backup.";
+                return "Latest backup is good: " + o.getJSONArray("chats").length() + " chats, " + o.getJSONArray("mem").length() + " memories (" + fs.get(0)[1] + ").";
+              } catch (Exception e) { return "The latest backup could not be read: " + e.getMessage(); }
+            }
+
+            String selfWrite() throws Exception {
+              Uri f = DocumentsContract.createDocument(ctx.getContentResolver(), parent(), "text/plain", "aria-selftest.tmp");
+              if (f == null) throw new Exception("could not create a file in the backup folder");
+              try (OutputStream o = ctx.getContentResolver().openOutputStream(f, "wt")) { o.write("ok".getBytes("UTF-8")); }
+              String back;
+              try (InputStream in = ctx.getContentResolver().openInputStream(f)) { back = new String(readAll(in), "UTF-8"); }
+              DocumentsContract.deleteDocument(ctx.getContentResolver(), f);
+              if (!back.equals("ok")) throw new Exception("read back did not match");
+              return "Wrote, read and removed a test file in the backup folder";
+            }
+          }
+          EOF
+          cat > app/src/main/java/app/aria/test/SelfTest.java <<'EOF'
+          package app.aria.test;
+          import android.content.Context;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.os.StatFs;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class SelfTest {
+            interface T { String run() throws Exception; }
+
+            static void add(JSONArray out, String name, T t) {
+              JSONObject o = new JSONObject();
+              try {
+                String d = t.run();
+                o.put("name", name); o.put("ok", true); o.put("detail", d == null ? "" : d);
+              } catch (Throwable e) {
+                try { o.put("name", name); o.put("ok", false); o.put("detail", String.valueOf(e.getMessage())); } catch (Exception ignored) {}
+              }
+              out.put(o);
+            }
+
+            static JSONArray run(Context ctx, Db db, Docs docs, Backups bk) {
+              JSONArray out = db.selfTest();
+              add(out, "Locked chats: scramble, unscramble and tamper check", () -> {
+                String x = "hello \u0627\u0631\u062f\u0648 test";
+                String e = Crypto.enc(x);
+                if (!Crypto.dec(e).equals(x)) throw new Exception("round trip failed");
+                int pos = e.length() - 10;
+                String bad = e.substring(0, pos) + (e.charAt(pos) == 'A' ? 'B' : 'A') + e.substring(pos + 1);
+                try { Crypto.dec(bad); } catch (java.security.GeneralSecurityException ok) { return "Tampering is detected"; }
+                throw new Exception("tampering was not detected");
+              });
+              add(out, "Phone screen lock is set", () -> {
+                if (!ctx.getSystemService(android.app.KeyguardManager.class).isDeviceSecure()) throw new Exception("No screen lock. App lock and locked chats need one.");
+                return "Screen lock found";
+              });
+              add(out, "Free space on the phone", () -> {
+                long mb = new StatFs(ctx.getFilesDir().getPath()).getAvailableBytes() / 1048576;
+                if (mb < 300) throw new Exception("Only " + mb + " MB free");
+                return mb + " MB free";
+              });
+              add(out, "Reading text from a picture (OCR)", () -> {
+                Bitmap b = Bitmap.createBitmap(900, 220, Bitmap.Config.ARGB_8888);
+                Canvas cv = new Canvas(b); cv.drawColor(Color.WHITE);
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); p.setColor(Color.BLACK); p.setTextSize(90);
+                cv.drawText("Hello Aria 2024", 30, 140, p);
+                String t = docs.ocr(b).trim(); b.recycle();
+                if (!t.toLowerCase().contains("hello")) throw new Exception("Read: \"" + t + "\"");
+                return "Read: " + t;
+              });
+              add(out, "Backup folder works", () -> bk.hasFolder() ? bk.selfWrite() : "No backup folder chosen yet (optional)");
+              return out;
+            }
+          }
+          EOF
+          cat > app/src/main/java/app/aria/test/Boot.java <<'EOF'
+          package app.aria.test;
+          import android.content.*;
+          public class Boot extends BroadcastReceiver {
+            @Override public void onReceive(Context c, Intent i) {
+              String r;
+              try { c.startForegroundService(new Intent(c, AriaService.class)); r = "service started"; }
+              catch (Exception e) { r = "service failed: " + e.getMessage(); }
+              c.getSharedPreferences("boot", 0).edit()
+                .putString("t", new java.util.Date().toString())
+                .putString("r", i.getAction() + " / " + r).apply();
+            }
+          }
+          EOF
+          cat > extra.js <<'EOF'
+          window.Mem=(()=>{
+          const PROJ=['Aria','Examora','Nibras'];
+          const STOP=new Set('the and for are was were with about from not yes please tell give make what how why who does did can could would should this that you your have has had its our out too any all mera meri mere hai hain ke ki ka ko se par aur kya'.split(' '));
+          const stem=w=>w.length>5?w.slice(0,5):w;
+          const words=s=>(s.toLowerCase().match(/[a-z0-9\u0600-\u06ff]{3,}/g)||[]).filter(w=>!STOP.has(w)).map(stem);
+          const proj=s=>PROJ.find(p=>new RegExp('\\b'+p+'\\b','i').test(s))||'';
+          const SPEC={'Interests':'Personal','Hobbies':'Personal','Habits':'Personal','Learning patterns':'Personal','Other':'Personal','Ongoing projects':'Project','Workflows':'Project','Preferences':'Preferences','Communication preferences':'Preferences','Instructions':'Preferences'};
+          const SENS=/(health|medical|medicine|diagnos|illness|disease|therapy|religio|church|mosque|salary|income|debt|loan|bank|password|pin code|sexual|political|vote|caste|immigration)/i;
+          const RX={
+           temp:/(for (this|right now|now)\b|just (now|for this)|only (now|today|this)|abhi ke liye|sirf abhi)/i,
+           strong:/\b(remember|keep (this |that )?in mind|don'?t forget|do not forget|save (this|that|it)|note (this|that)|note kar lo|you should know|from now on|whenever i|yaad rakh\w*|yaad rakho|bhool\w* mat|hamesha)\b|یاد رکھ|بھولنا مت|بھول مت/i,
+           fact:/^(my name is|i am called|call me|i live in|i work (at|in|as|for)|i study|i like|i love|i prefer|i don'?t like|mera naam|main .{2,30} (hoon|hun)\b|mujhe .{2,40} pasand)/i,
+           fix:/\b(irrelevant|not what i asked|you didn'?t understand|didn'?t understand|that('?s| is| was) wrong|wrong answer|i (am|was) not (asking|talking)|no,? i (am|was) not|stop repeating|don'?t repeat|already told you|galat|samajh nahi|yeh nahi pucha|ye nahi pucha)\b/i,
+           chat:/\b(in|for|during) this (chat|conversation)\b|\bthis (chat|conversation) only\b|\bonly in this (chat|conversation)\b|\b(is|iss) chat (mein|me|main)\b|\bsirf (is|iss) chat\b|اس چیٹ میں/i,
+           recall:/(other project|my project|earlier|previous (requirements|discussion|decisions?)|we (decided|discussed)|what did i (tell|say)|recall|remind me|continue the project|pichle|pehle)/i,
+           ref:/\b(it|this|that|these|those|continue|next|previous|again|more|also|too|same|isko|usko|woh|yeh|aage)\b/i,
+           always:/\b(always|never|stop|don'?t ever|do not ever|from now on|hamesha)\b/i
+          };
+          const LANG=/\b(english|french|urdu|hindi|arabic|spanish|german|punjabi|pashto|roman urdu)\b/i;
+          const subcat=s=>/(from now on|whenever i|always (reply|answer|use|write)|never (reply|use|write)|hamesha)/i.test(s)?'Instructions'
+           :/(reply|answer|speak|write|call me|short answers|long answers|language|urdu|english)/i.test(s)&&/prefer|want|like|please|always/i.test(s)?'Communication preferences'
+           :/prefer|pasand/i.test(s)?'Preferences':/(my project|working on|building|my app|aria|examora|nibras|feature)/i.test(s)?'Ongoing projects'
+           :/(when i |my process|my workflow|first i |then i )/i.test(s)?'Workflows':/(hobby|hobbies|i play|i enjoy|i paint|i draw|i cook|i collect)/i.test(s)?'Hobbies'
+           :/(every day|every morning|usually|my routine|i always|daily)/i.test(s)?'Habits':/(i learn best|i study|i revise|learning style)/i.test(s)?'Learning patterns'
+           :/(interested in|i like learning|i am into|curious about)/i.test(s)?'Interests':'Other';
+          const size=()=>{const m=(S.liveModel||'').match(/(\d+(?:\.\d+)?)([bm])/i);if(!m)return 1;const v=+m[1];return m[2].toLowerCase()=='m'?v/1000:v};
+          const bud=()=>size()<0.5?{mem:420,hist:900,doc:350,nd:2}:size()<1?{mem:600,hist:1300,doc:450,nd:3}:{mem:900,hist:2000,doc:600,nd:3};
+          const relevant=(t,c)=>{const ap=proj(t)||c.pr||'',q=new Set(words(t));
+           const sup=new Set(S.mem.filter(x=>x[3]&&x[8]).map(x=>x[8]));
+           return S.mem.map(m=>{if(!m[3]||m[5]=='rejected'||sup.has(m[1]))return null;const mp=m[6]||'';if(mp&&mp!=ap)return null;
+            let ov=0;words(m[1]).forEach(w=>{if(q.has(w))ov++});const sens=SENS.test(m[1]);if(sens&&!ov)return null;
+            let sc=ov*2;
+            if(!sens){if(m[4])sc+=3;if(/\b(who am i|my name|about me)\b/i.test(t)&&/(my name is|call me|mera naam|i am called)/i.test(m[1]))sc+=5;if(/\b(who am i|my name|what do you know|remember|about me)\b/i.test(t)&&m[0]=='Personal')sc+=2;
+             if(m[10]=='Instructions'||m[10]=='Communication preferences')sc+=2;if(Date.now()-(m[7]||0)<6048e5)sc+=.5}
+            return sc>0?[sc,m[1]]:null}).filter(Boolean).sort((a,b)=>b[0]-a[0]).slice(0,6)};
+          return{RX,proj,relevant,SPEC,ctx:()=>size()<0.5?1024:2048,
+           observe(t,c){const p=proj(t);if(p)c.pr=p;
+            if(RX.chat.test(t)){c.ci=c.ci||[];if(LANG.test(t))c.ci=c.ci.filter(x=>!LANG.test(x));c.ci.push(t.trim().slice(0,200));c.ci=c.ci.slice(-5);toast('Noted for this chat only.');return}
+            if(S.sw&&!S.sw.mem)return;if(RX.temp.test(t))return;
+            const isFix=RX.fix.test(t),standing=isFix&&RX.always.test(t);if(isFix&&!standing)return;
+            const strong=!isFix&&RX.strong.test(t),weak=!isFix&&!strong&&(RX.fact.test(t)||/^[Ii]'?m [A-Z][a-z]{2,15}\.?$/.test(t.trim()));
+            if(!strong&&!weak&&!standing)return;
+            let text=t.replace(/^\s*(please\s+)?(remember|keep in mind|don'?t forget)( that| this)?[:,]?\s*/i,'').trim();
+            if(!text||/^(this|that|it)[.!]?$/i.test(text)){toast('What should I remember? Say it again like: remember that ...');return}
+            if(S.mem.some(m=>m[1].toLowerCase()==text.toLowerCase()))return;
+            const sub=standing?'Instructions':subcat(text),cg=SPEC[sub],pol=(S.pol||{})[sub]||'auto';
+            if(pol=='off'){toast('Memory is turned off for '+sub+'.');return}
+            const sens=SENS.test(text),qw=new Set(words(text)),old=S.mem.find(x=>x[3]&&x[5]!='rejected'&&x[0]==cg&&x[1]!=text&&words(x[1]).filter(w=>qw.has(w)).length>=2);
+            const ok=strong&&text.length<=160&&pol=='auto'&&!old&&!sens;
+            S.mem.push([cg,text,'Chat: '+(c.enc?'a locked chat':c.t),ok?1:0,0,ok?'explicit':'proposed',proj(text)||(cg=='Project'?c.pr:'')||'',Date.now(),old?old[1]:'','',sub]);
+            toast(ok?'Saved to memory.':sens?'This looks private, so I only save it if you approve it in Memory.':old?'Aria suggests updating a saved memory. Review it in Memory.':standing?'Aria suggests remembering this rule. Review it in Memory.':'Aria suggests remembering this. Review it in Memory.')},
+           sys(SYS,t){const c=S.chats[S.cur];let s=SYS+' Never invent facts about the user; if you do not know, say so briefly.';
+            const mm=relevant(t,c);if(mm.length){let b='';for(const[,x]of mm){if((b+x).length>bud().mem)break;b+='\n- '+x}
+             if(b)s+='\nSaved facts about the user (use only if relevant):'+b}
+            let hits=[];
+            if(RX.recall.test(t)){const pj=proj(t);if(pj&&window.AriaDB){try{hits=JSON.parse(AriaDB.search(pj,8)).filter(x=>x.id!=c.id).slice(0,3)}catch(e){}}
+             if(hits.length)s+='\nFrom earlier chats about '+pj+':'+hits.map(x=>'\n- '+String(x.snip).replace(/[\[\]]/g,'')).join('');
+             if(!mm.length&&!hits.length)s+='\nNo saved information matches this question. Say you do not have it saved and ask the user.'}
+            const dq=/\b(document|doc|pdf|file|page|pages|book|chapter|paper|attached|uploaded|according to)\b|کتاب|دستاویز|فائل/i;
+            if(window.AriaDocs&&(dq.test(t)||(c.dd&&c.dd.length))){let hs=[];try{hs=JSON.parse(AriaDocs.find(t,bud().nd,(c.dd||[]).join(',')))}catch(e){}
+             if(hs.length)s+="\nExcerpts from the user's documents (answer from these when they help and name the document; if the answer is not here, say it is not in the document):"+hs.map(h=>'\n['+h.name+(h.page?', page '+h.page:'')+'] '+String(h.text).slice(0,bud().doc)).join('');
+             else if(dq.test(t))s+='\nNo matching text was found in the documents. Say so.'}
+            if(c.m.length>2)s+='\nThis chat is about: '+c.t+'.';
+            if(c.ci&&c.ci.length)s+='\nInstructions for this chat only (always follow the latest one): '+c.ci.map(x=>'- '+x).join(' ');
+            if(t.trim().split(/\s+/).length<=8&&RX.ref.test(t)&&c.m.length>=2)s+='\nThe user is referring to the conversation above. Use the previous messages to understand what they mean.';
+            if(RX.fix.test(t))s+='\nThe user says your last answer was wrong or irrelevant. Do not repeat it. Answer their actual request.';
+            return s},
+           hist(o,c,t){let a=o.slice();if(RX.fix.test(t)&&a.length&&a[a.length-1].role=='assistant')a.pop();
+            const out=[],lim=bud().hist;let n=0;
+            for(let i=a.length-1;i>=0;i--){const x=a[i],last=i>=a.length-1,cc=(x.role=='assistant'&&!last&&x.content.length>280)?x.content.slice(0,280)+'…':x.content.slice(0,900);
+             if(n+cc.length>lim)break;n+=cc.length;out.unshift({role:x.role,content:cc})}
+            while(out.length&&out[0].role!='user')out.shift();return out}};
+          })();
+          const _s0=send;send=async function(t){try{Mem.observe((t||'').trim(),S.chats[S.cur])}catch(e){}return _s0.apply(this,arguments)};
+          (()=>{
+          const KEY='aria2';
+          const __chatsFix=1;
+          let saved=null; try{saved=JSON.parse(localStorage.getItem(KEY))}catch(e){}
+          let dbs=null; try{ if(window.AriaDB){ const d=JSON.parse(AriaDB.load()); if(!d.error&&d.settings&&d.chats.length) dbs=d; else if(d.error) window.__dberr=d.error } }catch(e){}
+          if(dbs){ Object.assign(S,dbs.settings,{chats:dbs.chats,mem:dbs.mem}); }
+          else if(saved) Object.assign(S,saved);
+          else { S.chats=[{t:'New chat',m:[]}]; S.cur=0; S.mem=[]; }
+          S.chats.forEach(c=>{ if(typeof c.p=='string'){ c.pr=c.p; c.p=false } });
+          const fullData=()=>{ try{ toDb(); if(window.AriaDB&&AriaDB.exportAll){ const x=JSON.parse(AriaDB.exportAll()); if(!x.error) return x } }catch(e){}
+            return {app:'Aria',format:1,exported:new Date().toISOString(),chats:S.chats.filter(c=>!c.enc),mem:S.mem} };
+          const bk=()=>{ if(!window.AriaFiles) return toast('Saving files is not available here.');
+            const d=fullData();
+            AriaFiles.saveFile('aria-backup-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(d)) };
+          A.export=bk; A.backup=bk;
+          A.restore=()=>{ if(!window.AriaFiles) return toast('Opening files is not available here.'); AriaFiles.pickFile() };
+          window.toast=t=>{ let e=document.getElementById('snk'); if(!e){ e=document.createElement('div'); e.id='snk';
+            e.style.cssText='position:fixed;left:16px;right:16px;bottom:96px;z-index:60;padding:12px 16px;border-radius:14px;background:#262a4a;color:#fff;font:14px system-ui;box-shadow:0 6px 24px #0008;transition:opacity .3s;pointer-events:none';
+            document.body.appendChild(e) }
+            e.textContent=t; e.style.opacity=1; clearTimeout(e._t); e._t=setTimeout(()=>{e.style.opacity=0},2800) };
+          A.docs=()=>{ if(!window.AriaDocs) return toast('Not available here.'); let L=[]; try{ L=JSON.parse(AriaDocs.list()) }catch(e){} window.__nd=L.length; const u=AriaDocs.hasUrdu();
+            sheet('Documents',(L.length?L.map(x=>`<div class="card"><b>${esc(x.name)}</b><small>${x.pages} page(s) · ${x.chunks} parts · ${(x.size/1048576).toFixed(1)} MB${x.keep?' · original kept':''}</small>${B('docuse:'+x.id,'Ask about this')}${B('docdel:'+x.id,'Remove','bad')}</div>`).join(''):'<p>No documents yet.</p>')
+              +`<div class="card"><b>Add a document</b><small>PDF, Word, text file or a photo of a page. Documents stay separate from your personal memory.</small>${B('docadd:0','Add (keep only the text)')}${B('docadd:1','Add (keep the original too)')}</div>`
+              +`<div class="card"><b>Urdu reading</b><small>${u?'Installed. Aria can read Urdu in photos and scanned pages.':'Optional download so Aria can read Urdu in photos and scanned pages.'}</small>${u?'':B('geturdu','Download Urdu reading')}</div>`) };
+          A.docadd=k=>{ A.close(); AriaDocs.pick(k=='1') };
+          A.docuse=id=>{ const c=S.chats[S.cur]; c.dd=c.dd||[]; if(!c.dd.includes(id)) c.dd.push(id); A.close(); go('chat'); toast('This chat will use that document.') };
+          A.docdel=id=>ask('Remove this document?','Its text is removed from Aria. Your original file on the phone is not touched.','Remove',()=>{ AriaDocs.remove(id); S.chats.forEach(c=>{ if(c.dd) c.dd=c.dd.filter(x=>x!=id) }); setTimeout(A.docs,80) });
+          A.geturdu=()=>{ const s=AriaDocs.urduSize(); ask('Download Urdu reading?',s>0?'About '+(s/1048576).toFixed(1)+' MB, one time. Use Wi-Fi if you can.':'The size could not be checked. It is a few MB, one time.','Download',()=>AriaDocs.getUrdu()) };
+          A.docdone=(id,name,n)=>{ const c=S.chats[S.cur]; if(c){ c.dd=(c.dd||[]).concat(id) } toast('Ready: '+name+' ('+n+' parts). Ask me about it.') };
+          try{ if(window.AriaDocs) window.__nd=JSON.parse(AriaDocs.list()).length }catch(e){}
+          A.sec=()=>{ if(!window.AriaSec) return toast('Not available here.'); const on=AriaSec.appLock(),t=AriaSec.timeout();
+            sheet('Security',`<div class="card"><b>App lock</b><small>${on?'On. Aria asks for your phone screen lock when you open it, and hides its screen in recent apps.':'Off. Turn it on to ask for your phone screen lock when Aria opens.'}</small>${B(on?'applockoff':'applockon',on?'Turn off':'Turn on')}</div>`
+              +`<div class="card"><b>Ask again after</b>${[15,60,300].map(s=>B('sectimeout:'+s,(t==s?'● ':'')+(s<60?s+' seconds':(s/60)+' min'))).join('')}</div>`
+              +`<div class="card"><b>Locked chats</b><small>Protect chosen chats. They are stored scrambled and need your phone screen lock to open.</small>${B('locks','Choose chats')}</div>`
+              +'<p>Locked chats are not searched, not included in backups and never sent to the model while locked. If you uninstall Aria or erase the phone, locked chats cannot be recovered. Memories and documents are not scrambled in this version.</p>') };
+          A.applockon=()=>AriaSec.confirm('applockon:0'); A.applockoff=()=>AriaSec.confirm('applockoff:0');
+          A.sectimeout=s=>{ AriaSec.setTimeout(+s); A.sec() };
+          const lockChat=c=>{ if(!c||!c.enc||c.locked) return; AriaSec.lock(c.id); c.m=[]; c.off=0; c.t='Locked chat'; c.locked=true; delete DH[c.id] };
+          const lockAll=()=>S.chats.forEach(lockChat);
+          A.locks=()=>{ if(!window.AriaSec) return toast('Not available here.');
+            sheet('Locked chats',S.chats.map((c,i)=>`<div class="card"><b>${esc(c.enc&&c.locked?'Locked chat':(c.t||'New chat'))}</b><small>${c.enc?(c.locked?'Protected · locked':'Protected · open'):'Not protected'}</small>`
+              +(c.enc?(c.locked?B('cunlock:'+i,'Unlock'):B('clock:'+i,'Lock now'))+B('cunprot:'+i,'Remove protection'):B('cprot:'+i,'Protect this chat'))+'</div>').join('')||'<p>No chats.</p>') };
+          A.cprot=i=>{ toDb(); const c=S.chats[+i]; if(c&&c.id) AriaSec.confirm('protect:'+c.id) };
+          A.cunprot=i=>{ const c=S.chats[+i]; if(c&&c.id) AriaSec.confirm('unprotect:'+c.id) };
+          A.cunlock=i=>{ const c=S.chats[+i]; if(c&&c.id) AriaSec.confirm('unlock:'+c.id) };
+          A.clock=i=>{ lockChat(S.chats[+i]); A.locks() };
+          A.authok=tag=>{ const k=tag.indexOf(':'),op=tag.slice(0,k),id=tag.slice(k+1),c=S.chats.find(x=>x.id==id);
+            if(op=='applockon'||op=='applockoff'){ toast(op=='applockon'?'App lock is on.':'App lock is off.'); A.sec(); return }
+            if(!c) return;
+            if(op=='protect'){ if(AriaSec.convert(id,true)){ c.enc=true; c.locked=false; delete DH[id]; toast('This chat is protected.'); A.locks() } else toast('Could not protect it.') }
+            if(op=='unprotect'){ if(AriaSec.convert(id,false)){ c.enc=false; c.locked=false; delete DH[id]; toast('Protection removed.'); A.locks() } else toast('Could not remove protection.') }
+            if(op=='unlock'){ const j=AriaSec.open(id); if(!j) return toast('Could not unlock.'); Object.assign(c,JSON.parse(j),{enc:true,locked:false}); delete DH[id]; A.close(); render(); toast('Chat unlocked.') } };
+          document.addEventListener('visibilitychange',()=>{ if(document.hidden&&window.AriaSec) lockAll() });
+          let idleAt=Date.now(); ['click','keydown','input','touchstart'].forEach(e=>document.addEventListener(e,()=>{ idleAt=Date.now() },true));
+          setInterval(()=>{ if(window.AriaSec&&Date.now()-idleAt>180000) lockAll() },15000);
+          A.rules=()=>{ const P=S.pol||{};
+            sheet('Memory rules','<p>Choose what Aria may save for each kind of memory. Auto saves when you clearly ask. Ask only suggests it for you to approve. Off never saves. Private things like health, money or religion are never saved without your approval.</p>'+
+              Object.keys(Mem.SPEC).map(c=>`<div class="card"><b>${c}</b>${['auto','ask','off'].map(m=>B('pol:'+c+':'+m,(P[c]||'auto')==m?'● '+m:m)).join('')}</div>`).join('')) };
+          A.pol=r=>{ const [c,m]=r.split(':'); S.pol=S.pol||{}; S.pol[c]=m; A.rules() };
+          A.memhist=()=>{ if(!window.AriaDB) return toast('Not available here.'); let L=[]; try{ L=JSON.parse(AriaDB.history()) }catch(e){} window.__mh=L;
+            sheet('Memory history',L.length?'<p>Memories you changed. You can go back to an earlier wording.</p>'+L.map((x,i)=>`<div class="card"><b>Now: ${esc(x.now)}</b>${x.versions.map((v,j)=>`<small>Before: ${esc(v.text)}</small>${B('memuse:'+i+':'+j,'Use this wording')}`).join('')}</div>`).join(''):'<p>No memory has been changed yet.</p>') };
+          A.memuse=r=>{ const [i,j]=r.split(':').map(Number),x=window.__mh[i],v=x&&x.versions[j],m=v&&S.mem.find(e=>e[9]==x.mid); if(!m) return toast('Could not find that memory.'); m[1]=v.text; toast('Earlier wording restored.'); setTimeout(()=>A.memhist(),400) };
+          const memv0=A.memv; A.memv=i=>{ memv0(i); const o=document.querySelector('#ov>div'),m=S.mem[+i]; if(o&&m) o.insertAdjacentHTML('beforeend','<div class="card"><b>Edit this memory</b><textarea id="medit" rows="3" style="width:100%;padding:10px;border-radius:12px;border:1px solid #555;background:transparent;color:inherit">'+esc(m[1])+'</textarea>'+B('memsave:'+i,'Save changes','pri')+'</div>') };
+          A.memsave=i=>{ const e=document.getElementById('medit'),m=S.mem[+i]; if(!e||!m||!e.value.trim()) return; m[1]=e.value.trim(); toast('Memory updated.'); A.memv(i); render() };
+          A.deleted=()=>{ if(!window.AriaDB) return toast('Not available here.'); let L=[]; try{ L=JSON.parse(AriaDB.deleted()) }catch(e){}
+            sheet('Recently deleted',L.length?'<p>Deleted chats stay here for 30 days, then are removed for good.</p>'+L.map(x=>`<div class="card"><b>${esc(x.title||'Chat')}</b><small>${x.n} messages · ${Math.max(0,30-Math.floor((Date.now()-x.at)/864e5))} days left</small>${B('delrec:'+x.id,'Recover')}${B('delperm:'+x.id,'Delete forever','bad')}</div>`).join(''):'<p>Nothing here.</p>') };
+          A.delrec=id=>{ const j=AriaDB.recover(id); if(!j) return toast('Could not recover it.'); S.chats.push(JSON.parse(j)); toast('Chat recovered.'); A.deleted() };
+          A.delperm=id=>ask('Delete forever?','This chat cannot be recovered.','Delete forever',()=>{ AriaDB.purge(id); setTimeout(A.deleted,80) });
+          A.storage=()=>{ if(!window.AriaDB) return toast('Not available here.'); let u={}; try{ u=JSON.parse(AriaDB.usage()) }catch(e){}
+            const mb=((u.bytes||0)/1048576).toFixed(1);
+            sheet('Storage',`<div class="card"><b>Conversations</b><small>${u.chats||0} of 30 (planned limit) · ${u.messages||0} messages</small></div><div class="card"><b>Memories</b><small>${u.memories||0}</small></div><div class="card"><b>Recently deleted</b><small>${u.deleted||0} chats</small></div><div class="card"><b>Database size</b><small>${mb} MB of 50 MB (planned limit)</small></div><p>The limits are for testing and can change. Aria never deletes anything by itself when they are reached. It only warns you.</p>`) };
+          window.__cap=()=>{ try{ const u=JSON.parse(AriaDB.usage()); if((u.chats||0)>=27||(u.bytes||0)>=45*1048576) toast('Storage is almost full. Open Privacy, then Storage.') }catch(e){} };
+          setTimeout(window.__cap,5000);
+          V.privacy=()=>head('Your data','prefs')+'<main>'
+            +`<div class="card"><b>Memory</b><small>Choose what Aria remembers, and keep a copy of it.</small>${B('rules','Memory rules')}${B('dlmem','Download my memory')}${B('memhist','Memory history')}</div>`
+            +`<div class="card"><b>Chats</b><small>Find an old chat, or bring back one you deleted.</small>${B('find','Search all chats')}${B('deleted','Recently deleted')}</div>`
+            +`<div class="card"><b>Security</b><small>App lock and locked chats, using your phone screen lock.</small>${B('sec','Security')}</div>`
+            +`<div class="card"><b>Documents</b><small>Give Aria a PDF, Word file, text file or photo to read. Documents stay separate from your personal memory.</small>${B('docs','Documents')}</div>`
+            +`<div class="card"><b>Backup</b><small>Save everything as a file, or add a saved file back. Nothing is replaced.</small>${B('backup','Back up now')}${B('restore','Restore backup')}${B('backups','Backup settings')}</div>`
+            +`<div class="card"><b>Check</b><small>Test that memory, search, locks and reading all work on this phone, or compare models.</small>${B('selfcheck','Check everything')}${B('lab','Model test')}</div>`
+            +`<div class="card"><b>Space</b><small>See what is using space on this phone.</small>${B('storage','Storage')}</div>`
+            +`<div class="card">${B('wipe','Delete all data','bad')}</div></main>`;
+          const chatV=V.chat;
+          V.chat=function(){ const c=S.chats[S.cur];
+            if(c&&c.enc&&c.locked) return head('Locked chat','history')+'<main><div class="card"><b>This chat is locked</b><small>Open it with your phone screen lock.</small>'+B('cunlock:'+S.cur,'Unlock')+'</div></main>';
+            const h=chatV.apply(this,arguments);
+            return (c&&c.off>0)?h.replace('<main id="log">','<main id="log">'+B('earlier','Show earlier messages ('+c.off+')','pri')):h };
+          A.earlier=()=>{ const c=S.chats[S.cur]; if(!c||!c.off||!window.AriaDB) return; const from=Math.max(0,c.off-40); let a=[];
+            try{ a=JSON.parse(AriaDB.messages(c.id,c.off,c.off-from)) }catch(e){} c.m=a.concat(c.m); c.off=from; render() };
+          A.find=()=>{ sheet('Search all chats','<input id="fq" placeholder="Type a word" style="width:100%;padding:12px;border-radius:12px;border:1px solid #555;background:transparent;color:inherit" oninput="A.findgo(this.value)"><div id="fres"></div>'); setTimeout(()=>{ const i=document.getElementById('fq'); if(i) i.focus() },80) };
+          A.findgo=q=>{ const el=document.getElementById('fres'); if(!el) return; if(!window.AriaDB||q.trim().length<2){ el.innerHTML=''; return }
+            let r=[]; try{ r=JSON.parse(AriaDB.search(q,20)) }catch(e){}
+            el.innerHTML=r.length?r.map(x=>`<div class="card"><b>${esc(x.title||'Chat')}</b><small>${esc(x.snip)}</small>${B('openchat:'+x.id,'Open')}</div>`).join(''):'<p>No matches.</p>' };
+          A.openchat=id=>{ const i=S.chats.findIndex(c=>c.id==id); if(i<0) return toast('That chat is not available.'); S.cur=i; A.close(); go('chat') };
+          A.dlmem=()=>{ if(!window.AriaFiles) return toast('Saving files is not available here.');
+            const L=S.mem.filter(m=>m[3]&&m[5]!='rejected'),P=S.mem.filter(m=>!m[3]&&m[5]!='rejected'),f=m=>'- ['+m[0]+'] '+m[1]+'  ('+(m[2]||'')+(m[6]?', project '+m[6]:'')+')';
+            AriaFiles.saveFile('aria-memory-'+new Date().toISOString().slice(0,10)+'.txt','Aria memory\nSaved: '+new Date().toLocaleString()+'\n\nSAVED MEMORIES ('+L.length+')\n'+L.map(f).join('\n')+'\n\nWAITING FOR YOUR APPROVAL ('+P.length+')\n'+P.map(f).join('\n')+'\n') };
+          A.wipe=()=>ask('Delete all data?','This permanently deletes every chat, memory and recently deleted chat on this phone. It cannot be undone.','Delete everything',()=>{
+            S.chats=[{t:'New conversation',m:[]}]; S.cur=0; S.mem=[]; S.docs=[]; S.notes=[]; S.log=[];
+            try{ if(window.AriaDB) AriaDB.wipeAll() }catch(e){} Object.keys(DH).forEach(k=>delete DH[k]); toDb.last=null; render(); toast('All data deleted.') });
+          A.backups=()=>{ if(!window.AriaBk) return toast('Not available here.'); let s={}; try{ s=JSON.parse(AriaBk.status()) }catch(e){}
+            const when=s.last?new Date(s.last).toLocaleString():'never';
+            sheet('Backups',`<div class="card"><b>Backup folder</b><small>${s.folder?'Chosen. Backups are saved there as files you can keep or copy.':'Not chosen yet. Pick a folder on your phone.'}</small>${B('bkfolder',s.folder?'Change folder':'Choose folder')}</div>`
+              +`<div class="card"><b>Automatic backup</b><small>Aria saves a backup when it is open and one is due. Last backup: ${when}.</small>${[[0,'Off'],[1,'Daily'],[7,'Weekly']].map(x=>B('bksched:'+x[0],(s.days==x[0]?'● ':'')+x[1])).join('')}</div>`
+              +`<div class="card"><b>Keep the latest</b>${[3,5,10].map(n=>B('bkkeep:'+n,(s.keep==n?'● ':'')+n)).join('')}<small>Older ones are removed only after a new backup is checked and correct.</small></div>`
+              +`<div class="card"><b>Now</b>${B('bknow','Back up now')}${B('bkcheck','Check my latest backup')}<small>${s.count||0} backup file(s) in the folder.</small></div><p>Locked chats and documents are not included in backups.</p>`) };
+          A.bkfolder=()=>AriaBk.choose();
+          A.bksched=n=>{ AriaBk.setSchedule(+n); A.backups() }; A.bkkeep=n=>{ AriaBk.setKeep(+n); A.backups() };
+          A.bknow=()=>{ toast('Backing up...'); setTimeout(()=>{ const r=AriaBk.backupNow(JSON.stringify(fullData())); toast(r.startsWith('ok:')?'Backup saved and checked.':r); A.backups() },50) };
+          A.bkcheck=()=>{ toast(AriaBk.check()) };
+          const bkDue=()=>{ try{ if(window.AriaBk&&AriaBk.due()){ const r=AriaBk.backupNow(JSON.stringify(fullData())); if(r.startsWith('ok:')) toast('Automatic backup saved.') } }catch(e){} };
+          setTimeout(bkDue,20000); setInterval(bkDue,6*3600*1000);
+          A.storage=()=>{ if(!window.AriaDB) return toast('Not available here.'); let u={}; try{ u=JSON.parse(AriaDB.usage()) }catch(e){}
+            const L=Object.assign({chats:30,mb:50},S.lim),mb=(u.bytes||0)/1048576,dmb=(u.docBytes||0)/1048576,near=(u.chats||0)>=L.chats*0.9||mb>=L.mb*0.9;
+            sheet('Storage',`<div class="card"><b>Conversations</b><small>${u.chats||0} of ${L.chats} · ${u.messages||0} messages</small></div><div class="card"><b>Memories</b><small>${u.memories||0}</small></div><div class="card"><b>Documents</b><small>${u.docs||0} · ${dmb.toFixed(1)} MB of files read</small></div><div class="card"><b>Recently deleted</b><small>${u.deleted||0} chats</small></div><div class="card"><b>Database size</b><small>${mb.toFixed(1)} MB of ${L.mb} MB</small></div>`
+              +(near?'<p><b>Storage is almost full.</b> Delete what you no longer need, or raise the limits below. Aria never deletes anything by itself.</p>':'')
+              +`<div class="card"><b>Chat limit</b>${[30,100,500].map(n=>B('limchats:'+n,(L.chats==n?'● ':'')+n)).join('')}</div><div class="card"><b>Size limit</b>${[50,200,1000].map(n=>B('limmb:'+n,(L.mb==n?'● ':'')+n+' MB')).join('')}</div><p>These limits only warn you. Free space on the phone is separate.</p>`) };
+          A.limchats=n=>{ S.lim=Object.assign({chats:30,mb:50},S.lim,{chats:+n}); A.storage() };
+          A.limmb=n=>{ S.lim=Object.assign({chats:30,mb:50},S.lim,{mb:+n}); A.storage() };
+          window.__cap=()=>{ try{ const u=JSON.parse(AriaDB.usage()),L=Object.assign({chats:30,mb:50},S.lim); if((u.chats||0)>=L.chats*0.9||(u.bytes||0)>=L.mb*1048576*0.9) toast('Storage is almost full. Open Your data, then Storage.') }catch(e){} };
+          setTimeout(()=>{ if(window.__dberr) sheet('Saved data problem','<p>Aria could not open its saved data. Nothing was deleted. Close Aria and open it again. If this keeps happening, go to Your data and restore a backup.</p>') },3000);
+          const repHtml=rows=>'<table style="width:100%;font-size:13px">'+rows.map(r=>`<tr><td style="vertical-align:top">${r[1]?'✅':'❌'}</td><td><b>${esc(r[0])}</b><br><small>${esc(r[2]||'')}</small></td></tr>`).join('')+'</table>';
+          A.selfcheck=async()=>{ const rows=[],add=(n,ok,d)=>rows.push([n,!!ok,d||'']);
+            sheet('Check everything','<p>Running checks. This can take a minute. Please keep Aria open.</p>'); await new Promise(r=>setTimeout(r,200));
+            try{ JSON.parse(AriaSelf.run()).forEach(r=>add(r.name,r.ok,r.detail)) }catch(e){ add('Phone checks',false,String(e)) }
+            window.__nosave=1; const sv={mem:JSON.stringify(S.mem),chats:S.chats,cur:S.cur,pol:S.pol,sw:S.sw,live:S.liveModel},t0=window.toast; window.toast=()=>{};
+            try{ const d={t:'selftest',m:[],id:'selftest'}; S.chats=[d]; S.cur=0; S.sw={mem:1}; S.pol={}; S.mem=[]; const n=()=>S.mem.length;
+              Mem.observe('Remember that I prefer short answers',d); add('Saves a clear "remember" request',n()==1&&S.mem[0][3]==1);
+              Mem.observe('My name is Faizan',d); add('Only suggests a plain fact for approval',n()==2&&S.mem[1][3]==0);
+              Mem.observe('For this chat only, answer in French',d); add('Keeps one-chat instructions out of memory',n()==2&&d.ci&&d.ci.length==1);
+              Mem.observe('Remember that I take medicine for my health',d); add('Never saves private things without approval',n()==3&&S.mem[2][3]==0);
+              Mem.observe('What is DNA',d); add('Ignores ordinary questions',n()==3);
+              S.mem[1][3]=1; d.ci=[]; const sp=Mem.sys('SYS','Who am I'); add('Uses an approved name when asked',sp.includes('Faizan')); add('Hides private memory unless asked',!sp.includes('medicine'));
+              S.mem.push(['Project','Examora uses a quiz timer','x',1,0,'explicit','Examora',Date.now(),'']); add('Keeps projects apart',!Mem.sys('SYS','Tell me about the Aria timer').includes('quiz timer'));
+              const h=Mem.hist([{role:'user',content:'q'},{role:'assistant',content:'wrong'}],d,'No, that is irrelevant'); add('Drops a rejected reply after a correction',h.length==1&&h[0].role=='user');
+              S.liveModel='smollm2:135m'; const c1=Mem.ctx(); S.liveModel='lfm3:1.7b-qad-q4_0'; add('Sizes context to the model',c1==1024&&Mem.ctx()==2048);
+            }catch(e){ add('Memory checks',false,String(e)) }
+            finally{ S.mem=JSON.parse(sv.mem); S.chats=sv.chats; S.cur=sv.cur; S.pol=sv.pol; S.sw=sv.sw; S.liveModel=sv.live; window.toast=t0; window.__nosave=0 }
+            try{ const r=await fetch(OL+'/api/version'); add('Model engine is running',r.ok,(await r.json()).version||'') }catch(e){ add('Model engine is running',false,String(e)) }
+            window.__rep=rows; const bad=rows.filter(r=>!r[1]).length;
+            sheet('Check everything','<p><b>'+(bad?bad+' check(s) need attention.':'All '+rows.length+' checks passed.')+'</b></p>'+repHtml(rows)+B('repsave','Save this report')) };
+          A.repsave=()=>{ const t=(window.__rep||[]).map(r=>(r[1]?'PASS ':'FAIL ')+r[0]+(r[2]?' - '+r[2]:'')).join('\n'); if(window.AriaFiles) AriaFiles.saveFile('aria-check-'+new Date().toISOString().slice(0,10)+'.txt','Aria check '+new Date().toLocaleString()+'\n\n'+t+'\n') };
+          A.lab=()=>{ const L=S.models||[]; sheet('Model test','<p>Asks one model 7 identical questions using Aria memory and scores the answers. It can take several minutes. Keep Aria open and plugged in. Your chosen model is not changed.</p>'+(L.length?L.map((m,i)=>B('labgo:'+i,'Test '+m)).join(''):'<p>No models found.</p>')+'<div id="labout"></div>') };
+          A.labgo=async i=>{ const model=(S.models||[])[+i],out=document.getElementById('labout'); if(!model||!out||window.__lab) return; window.__lab=1; window.__nosave=1;
+            const sv={mem:JSON.stringify(S.mem),chats:S.chats,cur:S.cur,pol:S.pol,sw:S.sw,live:S.liveModel},rows=[],t0=window.toast; window.toast=()=>{}; let f0=0,f1=0; try{ f0=AriaSelf.memFree() }catch(e){}
+            const M=(c,x)=>['Personal',c,'x',1,0,'explicit','',Date.now(),'','m'+x,'Other'];
+            const cases=[{n:'Greets back',q:'Assalamualaikum',mem:[],ok:r=>/(salam|hello|\bhi\b|hey|alaikum|peace)/i.test(r)},
+              {n:'Remembers my name',q:'What is my name?',mem:[M('My name is Faizan',1)],ok:r=>/faizan/i.test(r)},
+              {n:'Does not invent facts',q:'What is my favourite colour?',mem:[],ok:r=>/(don'?t know|do not know|not sure|haven'?t|no information|not saved|tell me|don'?t have|what is)/i.test(r)},
+              {n:'Follows a correction',q:'No, I wanted Python code to add two numbers',pairs:[['Write a story about a cat','Once upon a time there was a cat.']],mem:[],ok:r=>/(def |print|python|\+)/i.test(r)},
+              {n:'Obeys a chat language rule',q:'Hello, how are you?',ci:['For this chat only, answer in French'],mem:[],ok:r=>/(bonjour|salut|\bje\b|vous|merci|ça va|bien)/i.test(r)},
+              {n:'Keeps projects apart',q:'Tell me about my Aria timer',mem:[['Project','Examora uses a quiz timer','x',1,0,'explicit','Examora',Date.now(),'','m2','Ongoing projects']],ok:r=>!/quiz timer/i.test(r)},
+              {n:'Understands a follow-up',q:'Explain it more simply',pairs:[['What is DNA','DNA is the molecule that carries genetic instructions in living things.']],mem:[],ok:r=>/(dna|gene|cell|living|instruction|code)/i.test(r)}];
+            try{ for(let k=0;k<cases.length;k++){ const c=cases[k]; out.innerHTML='<p>Question '+(k+1)+' of '+cases.length+': '+esc(c.n)+'...</p>';
+                const d={t:'lab',m:[],id:'lab',ci:c.ci||[]}; S.chats=[d]; S.cur=0; S.sw={mem:1}; S.pol={}; S.mem=c.mem.map(x=>x.slice()); S.liveModel=model;
+                const pairs=[]; (c.pairs||[]).forEach(p=>{ pairs.push({role:'user',content:p[0]},{role:'assistant',content:p[1]}); d.m.push(['me',p[0]],['ai',p[1],model+' (live)']) });
+                const body={model,messages:[{role:'system',content:Mem.sys(SYS,c.q)},...Mem.hist(pairs,d,c.q),{role:'user',content:c.q}],stream:false,think:false,options:{num_ctx:Mem.ctx(),num_predict:90,temperature:0.3}};
+                const t=performance.now(); let reply='',tps=0,err=''; try{ const r=await fetch(OL+'/api/chat',{method:'POST',body:JSON.stringify(body)}),j=await r.json(); reply=(j.message&&j.message.content)||''; if(j.eval_count&&j.eval_duration) tps=j.eval_count/(j.eval_duration/1e9); if(j.error) err=j.error }catch(e){ err=String(e) }
+                rows.push({n:c.n,ok:!err&&!!reply&&c.ok(reply),sec:((performance.now()-t)/1000).toFixed(1),tps:tps.toFixed(1),reply:(reply||err).replace(/\s+/g,' ').slice(0,140)}) }
+              try{ f1=AriaSelf.memFree() }catch(e){}
+            }finally{ S.mem=JSON.parse(sv.mem); S.chats=sv.chats; S.cur=sv.cur; S.pol=sv.pol; S.sw=sv.sw; S.liveModel=sv.live; window.toast=t0; window.__nosave=0; window.__lab=0;
+              if(model!==sv.live) fetch(OL+'/api/generate',{method:'POST',body:JSON.stringify({model,keep_alive:0})}).catch(()=>{}); try{ warm() }catch(e){} }
+            const pass=rows.filter(r=>r.ok).length; window.__labrep='Model test: '+model+'\nPassed '+pass+' of '+rows.length+'\nFree memory before/after: '+Math.round(f0/1024)+' MB / '+Math.round(f1/1024)+' MB\n\n'+rows.map(r=>(r.ok?'PASS ':'FAIL ')+r.n+' ('+r.sec+' s, '+r.tps+' tok/s)\n   '+r.reply).join('\n');
+            out.innerHTML='<p><b>'+esc(model)+': '+pass+' of '+rows.length+' passed.</b> Free memory '+Math.round(f0/1024)+' MB before, '+Math.round(f1/1024)+' MB after.</p><table style="width:100%;font-size:13px">'+rows.map(r=>`<tr><td style="vertical-align:top">${r.ok?'✅':'❌'}</td><td><b>${esc(r.n)}</b> <small>${r.sec} s · ${r.tps} tok/s</small><br><small>${esc(r.reply)}</small></td></tr>`).join('')+'</table>'+B('labsave','Save this report') };
+          A.labsave=()=>{ if(window.AriaFiles) AriaFiles.saveFile('aria-model-test-'+new Date().toISOString().slice(0,10)+'.txt',window.__labrep||'') };
+          window.__imp=txt=>{ let d; try{ d=JSON.parse(txt) }catch(e){ return toast('That is not an Aria backup file.') }
+            if(!d||d.app!='Aria'||!Array.isArray(d.chats)||!Array.isArray(d.mem)) return toast('That is not an Aria backup file.');
+            const ids=new Set(S.chats.map(c=>c.id)),txts=new Set(S.mem.map(m=>m[1])); let nc=0,nm=0;
+            d.chats.forEach(c=>{ if(c&&Array.isArray(c.m)&&c.id&&!ids.has(c.id)){ S.chats.push(c); nc++ } });
+            d.mem.forEach(m=>{ if(Array.isArray(m)&&typeof m[1]=='string'&&!txts.has(m[1])){ S.mem.push(m); nm++ } });
+            toast('Added '+nc+' chats and '+nm+' memories. Nothing was replaced.'); render() };
+          Object.assign(S,{busy:0,ctl:null,mic:false,vs:'Ready',said:'',v:'splash'});
+          const DH={},hs=x=>{let h=5381;for(let i=0;i<x.length;i++)h=((h<<5)+h+x.charCodeAt(i))|0;return h};
+          const mid=()=>'m'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+          const toDb=()=>{ if(!window.AriaDB) return false;
+            S.mem.forEach(m=>{ while(m.length<8) m.push(m.length==7?Date.now():''); if(m[8]==null) m[8]=''; if(!m[9]) m[9]=mid() });
+            const keep=Object.assign({},S); ['chats','mem','ctl','busy','models','said'].forEach(k=>delete keep[k]);
+            const changed=[],live=[];
+            S.chats.forEach(c=>{ c.id=c.id||('c'+Date.now().toString(36)+Math.random().toString(36).slice(2,8)); live.push(c.id);
+              if(c.enc&&c.locked) return;
+              const h=hs(JSON.stringify(c)); if(DH[c.id]!==h){ const {m,off,locked,...meta}=c; changed.push({id:c.id,meta,off:off||0,m,enc:!!c.enc}); DH[c.id]=h } });
+            const sig=hs(JSON.stringify([keep,live,S.mem])); if(!changed.length&&sig===toDb.last) return true;
+            let ok=false; try{ ok=!!AriaDB.save(JSON.stringify({settings:keep,changed,live,mem:S.mem})); if(ok) toDb.last=sig }catch(e){} return ok };
+          const save=()=>{ if(window.__nosave) return; if(S.v=='home'||S.v=='chat') S.done=1;
+            const ok=toDb();
+            if(window.AriaDB){ if(ok){ try{localStorage.removeItem(KEY)}catch(e){} } }
+            else { try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){} } };
+          setInterval(save,1000);
+          document.addEventListener('visibilitychange',save);
+          const prefs=V.prefs;
+          V.prefs=function(){const h=prefs.apply(this,arguments);
+            return h.includes('data-a="restart"')?h:h.replace('</main>',B('restart','Run setup again','pri alt')+'</main>')};
+          render();
+          const cv=document.createElement('canvas'); cv.id='wk';
+          cv.style.cssText='position:fixed;inset:0;width:100%;height:100%;z-index:99;background:#02030a;transition:opacity .9s';
+          document.body.appendChild(cv);
+          const W=cv.width=innerWidth,H=cv.height=innerHeight,c=cv.getContext('2d');
+          const fog=[...Array(26)].map((_,i)=>({x:Math.random()*W,y:H*(.5+Math.random()*.3),r:60+Math.random()*120,s:6+Math.random()*14}));
+          const pt=[...Array(70)].map(()=>({u:Math.random(),o:(Math.random()-.5)*60,d:Math.random()*.6}));
+          const Lp=(x,y,a,l)=>[x+Math.sin(a)*l,y+Math.cos(a)*l];
+          const ez=k=>k<0?0:k>1?1:k*k*(3-2*k);
+          function limb(x,y,a1,l1,a2,l2,w1,w2,w3){const p=Lp(x,y,a1,l1),q=Lp(p[0],p[1],a2,l2);
+            c.lineCap='round';c.lineWidth=w1;c.beginPath();c.moveTo(x,y);c.lineTo(p[0],p[1]);c.stroke();
+            c.lineWidth=w2;c.beginPath();c.moveTo(p[0],p[1]);c.lineTo(q[0],q[1]);c.stroke();return q}
+          function person(t,fx,fy,h,tone){const ph=t*7.5,walking=t<3.1,sw=walking?1:0,raise=ez((t-3.1)/.8);
+            const bob=walking?Math.abs(Math.sin(ph))*.012*h:0,hx=fx,hy=fy-.5*h-bob;let palm;
+            const leg=(o)=>{const s=Math.sin(ph+o)*.55*sw,kb=sw*.9*Math.max(0,Math.sin(ph+o-1.3));
+              limb(hx,hy,s,.25*h,s-kb,.25*h,.052*h,.04*h)};
+            const arm=(o,front)=>{const s=-Math.sin(ph+o)*.5*sw,a1=front?s+(2.3-s)*raise:s,a2=a1+.35+(front?.15*raise:0);
+              palm=limb(hx,hy-.33*h,a1,.17*h,a2,.16*h,.04*h,.032*h)||palm;return palm};
+            c.strokeStyle=c.fillStyle=tone;
+            leg(Math.PI);arm(0,false);
+            c.lineWidth=.1*h;c.beginPath();c.moveTo(hx,hy);c.lineTo(hx+.01*h,hy-.34*h);c.stroke();
+            c.beginPath();c.arc(hx+.02*h,hy-.43*h,.07*h,0,7);c.fill();
+            leg(0);const p=arm(Math.PI,true);return p}
+          function frame(t){c.clearRect(0,0,W,H);
+            let g=c.createRadialGradient(W/2,H*.4,0,W/2,H*.5,H*.9);g.addColorStop(0,'#0e1230');g.addColorStop(1,'#02030a');
+            c.fillStyle=g;c.fillRect(0,0,W,H);
+            const fy=H*.72,h=H*.34,fx=-.12*W+ez(t/3.1)*.5*W;
+            g=c.createLinearGradient(0,fy,0,H);g.addColorStop(0,'rgba(80,220,200,.25)');g.addColorStop(1,'rgba(0,0,0,0)');
+            c.fillStyle=g;c.fillRect(0,fy,W,H-fy);
+            for(let i=0;i<9;i++){const x=W*(.06+i*.11),k=Math.max(0,Math.min(1,(fx-x)/(W*.2)+1));
+              c.fillStyle=`rgba(110,231,216,${.08+.5*k})`;c.beginPath();c.ellipse(x,fy+8,W*.04,6,0,0,7);c.fill()}
+            c.save();c.translate(0,2*fy);c.scale(1,-1);c.globalAlpha=.12;person(t,fx,fy,h,'#6ee7d8');c.restore();c.globalAlpha=1;
+            c.save();c.shadowColor='#6ee7d8';c.shadowBlur=18;person(t,fx+2.5,fy-1.5,h,'#7be8ff');c.restore();
+            c.save();c.shadowColor='#a78bfa';c.shadowBlur=10;person(t,fx-1.5,fy,h,'#a78bfa');c.restore();
+            const palm=person(t,fx,fy,h,'#05070f');
+            const ox=W/2,oy=H*.38;
+            if(t>3.5){pt.forEach(q=>{const u=Math.max(0,Math.min(1,(t-3.5-q.d)/.9));if(u<=0||u>=1)return;
+              const e=ez(u),x=palm[0]+(ox-palm[0])*e+Math.sin(u*6+q.o)*q.o*(1-e),y=palm[1]+(oy-palm[1])*e-Math.sin(u*Math.PI)*90;
+              c.fillStyle=`rgba(150,255,235,${1-u*.4})`;c.beginPath();c.arc(x,y,2.2,0,7);c.fill()})}
+            const o=ez((t-4.2)/.9);
+            if(o>0){g=c.createRadialGradient(ox,oy,0,ox,oy,40+o*W);g.addColorStop(0,`rgba(255,255,255,${.95*o})`);
+              g.addColorStop(.25,`rgba(120,235,220,${.7*o})`);g.addColorStop(1,'rgba(2,3,10,0)');c.fillStyle=g;c.fillRect(0,0,W,H)}
+            fog.forEach(f=>{f.x=(f.x+f.s*.016)%(W+300);const q=c.createRadialGradient(f.x-150,f.y,0,f.x-150,f.y,f.r);q.addColorStop(0,'rgba(120,140,200,.07)');q.addColorStop(1,'rgba(120,140,200,0)');c.fillStyle=q;c.fillRect(f.x-150-f.r,f.y-f.r,2*f.r,2*f.r)})}
+          let t0=performance.now(),stop=0;
+          (function loop(){if(stop)return;frame(Math.min(5.3,(performance.now()-t0)/1000));requestAnimationFrame(loop)})();
+          let ended=false;
+          const w=cv,end=()=>{ if(ended)return; ended=true; w.style.opacity=0; render();
+            setTimeout(()=>{stop=1;w.remove()},900);
+            setTimeout(()=>{ if(S.v=='splash') go(S.done?'chat':'onboard'); },3200); };
+          w.onclick=end; setTimeout(end,5300);
+          checkLive().then(()=>render());
+          })();
+          EOF
+          python3 - <<'EOF'
+          import re
+          h = open('aria_connected6.html', encoding='utf-8').read()
+          assert '127.0.0.1:11434' in h
+          h = h.replace('127.0.0.1:11434', '127.0.0.1:11600')
+          for a, b in [
+            ("if(S.live&&!S.models.includes(S.liveModel))S.liveModel=S.models.includes('qwen3-0.6b-local:latest')?'qwen3-0.6b-local:latest':S.models[0];", "const L=S.models.find(x=>x.startsWith('lfm3'));if(S.live&&(!S.models.includes(S.liveModel)||(L&&!S.liveModel.startsWith('lfm3')&&!S.userPick)))S.liveModel=L||S.models[0];"),
+            ("A.lm=n=>{S.liveModel=n;", "A.lm=n=>{S.liveModel=n;S.userPick=1;"),
+            ("const opt=()=>({num_ctx:1024,", "const opt=()=>({num_ctx:Mem.ctx(),")]:
+              assert h.count(a) == 1, a
+              h = h.replace(a, b)
+          for a, b in [
+            ("{role:'system',content:SYS}", "{role:'system',content:Mem.sys(SYS,t)}"),
+            ("return o.slice(-4)})()", "return Mem.hist(o,c,t)})()"),
+            ("if(!S.live)return _send(t);", "if(!S.live){await checkLive();if(!S.live){toast('Aria is still starting. Please try again in a moment.');return}}"),
+            ("else _redo(i)};", "else toast('Regenerate works once Aria is ready.')};"),
+            ("S.mem.push(['Personal',rem[1],'You asked me to remember',1]);", "0;")]:
+              assert h.count(a) == 1, a
+              h = h.replace(a, b)
+          h = re.sub(r'<link[^>]*fonts\.g[^>]*>', '', h)
+          js = open('lucide.js', encoding='utf-8').read()
+          h, n = re.subn(r'<script src="https://cdn\.jsdelivr\.net/npm/lucide[^"]*"></script>', lambda m: '<script>' + js + '</script>', h)
+          assert n == 1
+          open('app/src/main/assets/index.html', 'w', encoding='utf-8').write(h + '<script>' + open('extra.js', encoding='utf-8').read() + '</script>')
+          EOF
+          R=https://packages.termux.dev/apt/termux-main
+          curl -fsSL $R/dists/stable/main/binary-aarch64/Packages -o Packages
+          for p in ollama libc++; do
+            f=$(awk -v p="$p" '$1=="Package:"{m=($2==p)} m&&$1=="Filename:"{print $2; exit}' Packages)
+            echo "Using $f"
+            curl -fsSL "$R/$f" -o pkg.deb
+            dpkg-deb -x pkg.deb root
+          done
+          U=root/data/data/com.termux/files/usr
+          J=app/src/main/jniLibs/arm64-v8a
+          cp $U/bin/ollama $J/libollama.so
+          cp $U/lib/ollama/llama-server $J/libllamaserver.so
+          cp $U/lib/ollama/*.so $U/lib/libc++_shared.so $J/
+          ls -l $J
+      - name: Use saved signing key if present
+        run: |
+          if [ -f debug.keystore ]; then mkdir -p ~/.android && cp debug.keystore ~/.android/debug.keystore; fi
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aria-keystore-backup
+          path: ~/.android/debug.keystore
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aria-v21-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
